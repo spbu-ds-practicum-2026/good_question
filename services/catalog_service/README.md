@@ -95,7 +95,7 @@ pytest -q
 - `CATALOG_DATABASE_URL` — отдельная PostgreSQL Catalog DB.
 - `PORT` — порт сервиса, по умолчанию 8001.
 - `AUTO_CREATE_SCHEMA` — создание таблиц при старте для демо; SQL миграция лежит в `migrations/001_create_products.sql`.
-- PostgreSQL миграция `migrations/002_products_name_trgm.sql` включает `pg_trgm` и GIN-индекс для ускорения поиска названия по подстроке. Применяется после базовой миграции.
+- PostgreSQL миграция `migrations/002_product_name_trgm.sql` включает `pg_trgm` и GIN-индекс для ускорения поиска названия по подстроке. Применяется после базовой миграции.
 - `ORDER_SERVICE_URL` — адрес Order Service.
 - `ORDER_INITIAL_STOCK_PATH` — шаблон пути установки начального остатка.
 - `ORDER_TIMEOUT` — таймаут вызова Order Service, по умолчанию 2 секунды.

@@ -8,13 +8,13 @@
 |---|---|---|
 | `GET /products` с `q`, `category`, `minPrice`, `maxPrice`, `limit`, `offset`; `GET /products/{sku}` | Совпадает | Соответствует |
 | Корзина: `GET /cart`, `POST /cart/items`, `PATCH /cart/items/{sku}`, `DELETE /cart/items/{sku}` | В Gateway и Order Service используется `PUT /cart/items/{sku}` для количества | Метод отличается: PATCH требуется решением, PUT реализован |
-| `POST /orders` с `Idempotency-Key`; `GET /orders` и `/orders/{orderId}` | Совпадает по маршрутам; checkout использует серверную корзину и `pickup_point`, `payment_mode` | Частично: решение не фиксирует точную JSON-схему |
-| Управление каталогом: `POST /admin/products`, `PUT /admin/products/{sku}`; управление остатками через `/admin/stock/{sku}` | Реализованы `POST /products`, `PATCH /products/{sku}` и `PUT /stock/{sku}/initial` | Маршруты и методы расходятся; отдельной операции изменения остатка нет, есть установка начального остатка |
-| `PATCH /admin/orders/{orderId}/status` | Реализован `PATCH /orders/{order_id}/status` | Маршрут отличается; Gateway ограничивает PATCH ролью admin |
+| `POST /orders` с `Idempotency-Key`; `GET /orders` и `/orders/{orderId}` | Маршруты совпадают. Checkout использует серверную корзину и поля `pickup_point`, `payment_mode` | Соответствует |
+| Управление каталогом: `POST /admin/products`, `PUT /admin/products/{sku}`; управление остатками через `/admin/stock/{sku}` | Реализованы `POST /products`, `PATCH /products/{sku}`, `PUT /stock/{sku}` и `PUT /stock/{sku}/initial` | Маршруты и методы расходятся, функциональность доступна администратору |
+| `PATCH /admin/orders/{orderId}/status` | Реализован `PATCH /admin/orders/{order_id}/status` и его альтернативный путь `PATCH /orders/{order_id}/status` | Соответствует, Gateway ограничивает оба маршрута ролью admin |
 | Уведомления: `GET /notifications` | Совпадает | Соответствует |
-| Доступность каталога и истории заказов через чтение с реплики после failover | Реплика чтения в API/конфигурации приложения не настроена | Не соответствует инфраструктурному требованию |
+| Доступность каталога и истории заказов после failover | Каталог использует отдельную БД. Order Service выбирает реплику для истории, деталей заказов и уведомлений (`target_session_attrs=prefer-standby`) и подключается через соответствующий PgBouncer | Соответствует архитектурному требованию |
 
-Таблица фиксирует расхождения, а не переопределяет контракт техрешения. Пути с `/admin` из документа решения не следует путать с фактическими путями: Gateway сейчас принимает приведённые ниже фактические маршруты.
+В таблицах ниже приведены фактические маршруты Gateway.
 
 Ошибки Gateway имеют вид `{"error":{"code":"...","message":"..."}}`. Неизвестный маршрут возвращает 404, неподдерживаемый метод — 405, недействительный токен — 401, недостаточная роль — 403.
 
@@ -38,9 +38,10 @@
 | PUT | `/cart/items/{sku}` | `{ "quantity": 2 }` | пользователь |
 | DELETE | `/cart/items/{sku}` | — | пользователь |
 | GET | `/stock/{sku}` | — | пользователь |
+| PUT | `/stock/{sku}` | `{ "quantity": 20, "expected_available": 10 }` | admin |
 | PUT | `/stock/{sku}/initial` | `{ "quantity": 20 }` | admin; Catalog вызывает для начального остатка |
 
-Изменения корзины и установка начального остатка отвечают 204 либо возвращают результат операции согласно сервису.
+Изменения корзины возвращают 204. Операции установки начального и изменения доступного остатка возвращают 200 с результатом операции. Если доступный остаток изменился после чтения администратором, запрос с прежним `expected_available` возвращает 409.
 
 ## Заказы и уведомления
 
@@ -50,12 +51,13 @@
 | GET | `/orders` | `limit` (20, максимум 100), `offset` | пользователь; admin видит заказы всех пользователей |
 | GET | `/orders/{order_id}` | UUID заказа | владелец или admin |
 | GET | `/orders/{order_id}/history` | UUID заказа | владелец или admin |
+| PATCH | `/admin/orders/{order_id}/status` | `{ "status": "READY" }` | admin |
 | PATCH | `/orders/{order_id}/status` | `{ "status": "READY" }` | admin |
 | GET | `/notifications` | `limit`, `offset` | пользователь |
 
 Заказ создаётся из серверной корзины; список товаров и количество в теле checkout не передаются. `payment_mode` принимает `success` или `fail`, по умолчанию `success`. Повтор checkout с тем же ключом и тем же телом идемпотентен.
 
-Допустимые статусы, заданные API: `PENDING_PAYMENT`, `PAID`, `READY`, `COMPLETED`, `CANCELLED`; допустимость перехода проверяет сервис. В решении маршрут статуса имеет префикс `/admin`, а в реализации его нет.
+Допустимые статусы API — `PENDING_PAYMENT`, `PAID`, `READY`, `COMPLETED`, `CANCELLED`. Допустимость перехода проверяет сервис.
 
 ## Внутренние API
 
@@ -64,7 +66,6 @@
 | Метод | Путь | Назначение |
 |---|---|---|
 | GET | `/internal/products/{sku}/price` (Catalog) | получение цены Order Service |
-| GET/PUT | `/stock/{sku}` и `/stock/{sku}/initial` | Order Service; Gateway публикует соответственно GET и admin PUT |
 | GET | `/payments/{order_id}` (Payment Mock) | просмотр платежа; доступен только admin сервиса |
 
 ## Служебные маршруты
