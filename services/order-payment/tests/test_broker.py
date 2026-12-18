@@ -109,6 +109,71 @@ def test_full_outbox_pipeline_with_duplicate_delivery(isolated_broker, system):
         assert session.scalar(select(func.count()).select_from(orders.Notification)) == 2
 
 
+@pytest.mark.integration
+def test_commit_before_ack_redelivers_without_second_effect(isolated_broker, system, demo):
+    from sqlalchemy import func, select
+    from order_payment.orders import models as m
+    from order_payment.orders.service import Checkout, OrderService
+    from order_payment import payments
+
+    settings, _ = isolated_broker
+    queue = next(q for q, keys in broker.QUEUES.items() if 'payment.completed' in keys)
+    system.orders.initialize_stock('MILK', 2)
+    system.orders.change_cart('u', 'MILK', 1)
+    order, _ = system.orders.checkout('u', 'ack-lost', Checkout(pickup_point='shop-1'))
+    with system.order_sessions() as session:
+        command = Event.model_validate(session.scalar(select(m.Outbox)).body)
+    system.payments.handle(command)
+    with system.payment_sessions() as session:
+        result = Event.model_validate(session.scalar(select(payments.Outbox)).body)
+    demo.evidence('Реальное событие оплаты', eventId=str(result.event_id), orderId=order['id'], queue=queue)
+    demo.check('Подготовлен один результат оплаты для доставки без auto-ack', result.event_type, 'payment.completed')
+    broker.RabbitPublisher(settings).publish(result.wire(), result.event_type, str(result.event_id))
+    with broker.connection(settings) as conn:
+        channel = conn.channel()
+        method, _, body = channel.basic_get(queue=queue, auto_ack=False)
+        assert method is not None
+        assert system.orders.handle_payment(Event.model_validate_json(body))
+        # Close the AMQP connection AFTER the DB commit, deliberately without basic_ack.
+
+    with system.order_sessions() as session:
+        committed = {'status': session.get(m.Order, order['id']).status,
+                     'processed': session.scalar(select(func.count()).select_from(m.ProcessedEvent))}
+    demo.check('Сообщение получено без auto-ack, COMMIT выполнен, соединение закрыто БЕЗ ACK',
+               committed, {'status': 'PAID', 'processed': 1})
+    fresh_consumer = OrderService(system.order_sessions, system.catalog)
+    seen = []
+    def handle(message):
+        seen.append(message.event_id)
+        assert not fresh_consumer.handle_payment(message)
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not seen:
+        if not broker.consume_once(settings, queue, handle):
+            time.sleep(.05)
+    assert seen == [result.event_id]
+    demo.check('Новый consumer получил ТОТ ЖЕ eventId, повторный эффект не применён',
+               [str(e) for e in seen], [str(result.event_id)])
+    assert not broker.consume_once(settings, queue, lambda _: pytest.fail('Expected empty queue'))
+    with system.order_sessions() as session:
+        assert session.get(m.Order, order['id']).status == 'PAID'
+        assert session.get(m.Reservation, (order['id'], 'MILK')).status == 'CONSUMED'
+        assert session.get(m.Stock, 'MILK').available == 1
+        assert session.scalar(select(func.count()).select_from(m.History)) == 2
+        assert session.scalar(select(func.count()).select_from(m.Notification)) == 2
+        assert session.scalar(select(func.count()).select_from(m.ProcessedEvent)) == 1
+        final = {'status': session.get(m.Order, order['id']).status,
+                 'reserve': session.get(m.Reservation, (order['id'], 'MILK')).status,
+                 'stock': session.get(m.Stock, 'MILK').available,
+                 'history': session.scalar(select(func.count()).select_from(m.History)),
+                 'notifications': session.scalar(select(func.count()).select_from(m.Notification)),
+                 'processed': session.scalar(select(func.count()).select_from(m.ProcessedEvent))}
+    demo.check('ACK выполнен, очередь пуста; эффект оплаты и уведомления не продублированы',
+               final, {'status': 'PAID', 'reserve': 'CONSUMED', 'stock': 1,
+                       'history': 2, 'notifications': 2, 'processed': 1})
+    demo.finish('Integration-5: реальная redelivery после COMMIT до ACK')
+
+
 def test_invalid_message_is_dead_lettered(isolated_broker):
     settings, queue = isolated_broker
     with broker.connection(settings) as conn:

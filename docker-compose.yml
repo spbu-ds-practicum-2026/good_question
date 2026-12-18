@@ -10,11 +10,11 @@ x-postgres: &postgres
 
 x-order-image: &order-image
   image: ${COMPOSE_PROJECT_NAME:-good_question}-order-payment:demo
-  build: ./services/order-payment
+  pull_policy: never
 
 x-orders-env: &orders-env
-  ORDERS_DATABASE_URL: postgresql+psycopg://demo:demo@orders-pgbouncer:5432/orders
-  CATALOG_URL: http://catalog:8001
+  ORDERS_DATABASE_URL: ${ORDERS_DATABASE_URL:-postgresql+psycopg://demo:demo@orders-pgbouncer:5432/orders}
+  CATALOG_URL: http://service-lb:8001
   RABBITMQ_URL: amqp://demo:demo@rabbitmq:5672/%2F
 
 x-payments-env: &payments-env
@@ -23,10 +23,11 @@ x-payments-env: &payments-env
 
 x-catalog-image: &catalog-image
   image: ${COMPOSE_PROJECT_NAME:-good_question}-catalog:demo
-  build: ./services/catalog_service
+  pull_policy: never
   environment:
     CATALOG_DATABASE_URL: postgresql+psycopg://demo:demo@catalog-db:5432/catalog
-    ORDER_SERVICE_URL: http://order-api:8002
+    ORDER_SERVICE_URL: http://service-lb:8002
+    AUTO_CREATE_SCHEMA: "false"
 
 x-http-health: &http-health
   interval: 2s
@@ -65,7 +66,7 @@ services:
 
   orders-etcd:
     image: quay.io/coreos/etcd:v3.5.17
-    command: ["/usr/local/bin/etcd", "--name=orders-etcd", "--data-dir=/etcd-data", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd:2379"]
+    command: ["/usr/local/bin/etcd", "--name=orders-etcd", "--data-dir=/etcd-data", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd:2379", "--enable-v2=true"]
     volumes: [orders-etcd-data:/etcd-data]
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
@@ -76,21 +77,21 @@ services:
   orders-patroni-1:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-1
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-1:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-1:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
     volumes: [orders-ha-1:/home/postgres/pgroot]
     depends_on: {orders-etcd: {condition: service_healthy}}
 
   orders-patroni-2:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-2
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-2:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-2:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
     volumes: [orders-ha-2:/home/postgres/pgroot]
     depends_on: {orders-etcd: {condition: service_healthy}}
 
   orders-patroni-3:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-3
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-3:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-3:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
     volumes: [orders-ha-3:/home/postgres/pgroot]
     depends_on: {orders-etcd: {condition: service_healthy}}
 
@@ -130,12 +131,22 @@ services:
     depends_on:
       rabbitmq: {condition: service_healthy}
 
+  orders-bootstrap:
+    <<: *order-image
+    command: ["python", "-m", "order_payment.bootstrap"]
+    environment:
+      ORDERS_BOOTSTRAP_URL: postgresql://postgres:demo@orders-haproxy:5432/postgres?target_session_attrs=read-write
+    depends_on:
+      orders-haproxy: {condition: service_started}
+
   orders-migrate:
     <<: *order-image
+    build: ./services/order-payment
     command: ["python", "-m", "order_payment.cli", "migrate", "orders"]
     environment: *orders-env
     depends_on:
       orders-pgbouncer: {condition: service_started}
+      orders-bootstrap: {condition: service_completed_successfully}
 
   payments-migrate:
     <<: *order-image
@@ -144,16 +155,41 @@ services:
     depends_on:
       payments-db: {condition: service_healthy}
 
-  catalog:
+  catalog-schema:
+    <<: *catalog-image
+    build: ./services/catalog_service
+    command: ["python", "-c", "from catalog_service.database import Base, make_sessions; from catalog_service import models; sessions, engine = make_sessions(); Base.metadata.create_all(engine); engine.dispose()"]
+    depends_on:
+      catalog-db: {condition: service_healthy}
+
+  catalog: &catalog-api
     <<: *catalog-image
     restart: unless-stopped
     depends_on:
-      catalog-db: {condition: service_healthy}
+      catalog-schema: {condition: service_completed_successfully}
     healthcheck:
       <<: *http-health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health/ready', timeout=2)"]
 
-  order-api:
+  catalog-2:
+    <<: *catalog-api
+
+  service-lb:
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    depends_on:
+      catalog: {condition: service_healthy}
+      catalog-2: {condition: service_healthy}
+      order-api: {condition: service_healthy}
+      order-api-2: {condition: service_healthy}
+    volumes:
+      - ./deploy/services/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./deploy/services/unavailable.http:/usr/local/etc/haproxy/unavailable.http:ro
+    healthcheck:
+      <<: *http-health
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8001/health/ready && wget -q -O /dev/null http://127.0.0.1:8002/health/ready"]
+
+  order-api: &order-api
     <<: *order-image
     restart: unless-stopped
     command: ["uvicorn", "order_payment.orders.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8002"]
@@ -163,6 +199,9 @@ services:
     healthcheck:
       <<: *http-health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8002/health/ready', timeout=2)"]
+
+  order-api-2:
+    <<: *order-api
 
   payment-mock:
     <<: *order-image
@@ -205,13 +244,16 @@ services:
     depends_on:
       catalog: {condition: service_healthy}
       order-api: {condition: service_healthy}
+      order-api-2: {condition: service_healthy}
+      catalog-2: {condition: service_healthy}
+      service-lb: {condition: service_healthy}
 
   gateway:
     build: ./services/gateway
     restart: unless-stopped
     environment:
-      CATALOG_URL: http://catalog:8001
-      ORDER_URL: http://order-api:8002
+      CATALOG_URL: http://service-lb:8001
+      ORDER_URL: http://service-lb:8002
       GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-6}
       JWT_SECRET: ${JWT_SECRET:-semerochka-local-demo-signing-key-change-me}
     ports:

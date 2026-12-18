@@ -83,6 +83,22 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["error"]["code"], "upstream_unavailable")
 
+    def test_new_admin_routes_and_pool_unavailable(self):
+        self.use_upstream(lambda request: httpx.Response(200, json={"ok":True},
+                          headers={"X-Service-Instance":"order-2"}))
+        for path, method in [("/stock/MILK", "PUT"),
+                             ("/admin/orders/order-1/status", "PATCH"),
+                             ("/orders/order-1/status", "PATCH")]:
+            self.assertEqual(self.client.request(method, path).status_code, 401)
+            self.assertEqual(self.client.request(method, path, headers=auth()).status_code, 403)
+            response = self.client.request(method, path, headers=auth('admin'))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers['x-service-instance'], 'order-2')
+        self.use_upstream(lambda request: httpx.Response(503, headers={'X-Pool-Unavailable':'1'}))
+        response = self.client.get('/products', headers=auth())
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['error']['code'], 'upstream_unavailable')
+
     def test_total_timeout(self):
         async def slow(request):
             await asyncio.sleep(5)

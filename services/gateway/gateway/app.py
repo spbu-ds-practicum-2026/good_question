@@ -13,7 +13,7 @@ from gateway.tokens import ROLES, SUBJECT, signing_key
 
 SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 REQUEST_HEADERS = ("accept", "content-type", "idempotency-key")
-RESPONSE_HEADERS = ("content-type", "idempotency-replayed")
+RESPONSE_HEADERS = ("content-type", "idempotency-replayed", "x-service-instance")
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,9 @@ ROUTES = (
     Route(re.compile(f"/orders/{SEGMENT}(?:/history)?"), "order", frozenset({"GET"})),
     Route(re.compile(f"/orders/{SEGMENT}/status"), "order",
           frozenset({"PATCH"}), frozenset({"PATCH"})),
-    Route(re.compile(f"/stock/{SEGMENT}"), "order", frozenset({"GET"})),
+    Route(re.compile(f"/admin/orders/{SEGMENT}/status"), "order",
+          frozenset({"PATCH"}), frozenset({"PATCH"})),
+    Route(re.compile(f"/stock/{SEGMENT}"), "order", frozenset({"GET", "PUT"}), frozenset({"PUT"})),
     Route(re.compile(f"/stock/{SEGMENT}/initial"), "order",
           frozenset({"PUT"}), frozenset({"PUT"})),
     Route(re.compile(r"/notifications"), "order", frozenset({"GET"})),
@@ -118,6 +120,9 @@ def create_app(
         except (httpx.TimeoutException, TimeoutError):
             return error(504, "upstream_timeout", f"Сервис {route.upstream} не ответил вовремя")
         except httpx.RequestError:
+            return error(503, "upstream_unavailable", f"Сервис {route.upstream} временно недоступен")
+
+        if upstream.status_code == 503 and upstream.headers.get("x-pool-unavailable") == "1":
             return error(503, "upstream_unavailable", f"Сервис {route.upstream} временно недоступен")
 
         if upstream.is_error:
