@@ -53,8 +53,9 @@ class SQLChecks:
         self.sql(f'CREATE SCHEMA "{schema}";')
         self.schemas.append(schema)
         root = Path(__file__).resolve().parents[1]
-        migration = root / "order_payment" / "migrations" / service / "001_init.sql"
-        self.sql("BEGIN;\n" + migration.read_text() + "\nCOMMIT;", schema)
+        migrations = root / "order_payment" / "migrations" / service
+        for migration in sorted(migrations.glob("*.sql")):
+            self.sql("BEGIN;\n" + migration.read_text() + "\nCOMMIT;", schema)
         self.equal(self.sql(
             "SELECT count(*) FROM information_schema.tables "
             f"WHERE table_schema = '{schema}';"
@@ -119,12 +120,12 @@ class SQLChecks:
 
         self.sql(insert_order, orders)
         self.sql(f"""
-            INSERT INTO idempotency_keys VALUES (
+            INSERT INTO idempotency_keys (user_id, key, request_hash, order_id, response) VALUES (
                 'u', 'key-1', repeat('a', 64), '{order_id}', '{{}}'
             );
         """, orders)
         self.sql(f"""
-            INSERT INTO idempotency_keys VALUES (
+            INSERT INTO idempotency_keys (user_id, key, request_hash, order_id, response) VALUES (
                 'u', 'key-1', repeat('b', 64), '{order_id}', '{{}}'
             );
         """, orders, error="23505")

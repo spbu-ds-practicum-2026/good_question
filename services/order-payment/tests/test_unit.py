@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from order_payment.messaging import Event, PaymentData
+from order_payment.messaging import Event, OrderStatusData, PaymentData
 from order_payment.orders.api import CartChange, CatalogClient, create_app
 from order_payment.orders.service import Checkout
 from order_payment.shared import DomainError
@@ -84,6 +84,16 @@ def test_event_round_trip_has_stable_id():
     event = Event(event_type="payment.requested", data=PaymentData(order_id=uuid4(), amount=100))
     assert Event.model_validate(event.wire()) == event
     assert event.wire()["eventId"] == str(event.event_id)
+
+
+def test_status_event_has_its_own_payload():
+    status = OrderStatusData(order_id=uuid4(), status="PAID", reason="payment_completed")
+    event = Event(event_type="order.status.changed", data=status)
+    assert Event.model_validate(event.wire()) == event
+    with pytest.raises(ValidationError):
+        Event(event_type="payment.completed", data=status)
+    with pytest.raises(ValidationError):
+        Event(event_type="order.status.changed", data=PaymentData(order_id=uuid4(), amount=100))
 
 
 def test_health_and_authentication_do_not_require_database():

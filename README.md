@@ -87,11 +87,13 @@ Exchange `payments.events` имеет тип `direct`. Все очереди и 
 | --- | --- | --- |
 | `payments.commands` | Payment Mock | `payment.requested`, `payment.refund.requested` |
 | `orders.payments` | Order Service | `payment.completed`, `payment.failed` |
+| `orders.events` | — | `order.status.changed` |
 
 Общий формат сообщения задаётся моделью `Event` в `order_payment/messaging.py`.
 В JSON передаются `eventId` (UUID, совпадает с AMQP `message_id`),
-`eventType` (совпадает с ключом маршрутизации), `occurredAt` и `data`
-с полями `orderId`, `amount` (копейки), `currency` и `paymentMode`.
+`eventType` (совпадает с ключом маршрутизации), `occurredAt` и `data`.
+Данные событий оплаты содержат `orderId`, `amount` (копейки), `currency` и `paymentMode`.
+Событие `order.status.changed` содержит `orderId`, `status` и `reason`.
 Relay помечает запись Outbox опубликованной после подтверждения RabbitMQ.
 Потребитель подтверждает доставку после коммита транзакции с бизнес-эффектом
 и записью `eventId` в `processed_events`.

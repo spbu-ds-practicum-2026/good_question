@@ -60,7 +60,9 @@ def run_worker(service_name: str, task: str, sessions, settings: Settings) -> No
             if task == "relay":
                 worked = relay_once(sessions, outbox, publisher, settings.outbox_retry_seconds)
             elif task == "expire":
-                worked = bool(service.expire())
+                expired = service.expire()
+                cleaned = service.cleanup_idempotency_keys()
+                worked = bool(expired or cleaned)
             else:
                 worked = consume_once(
                     settings,

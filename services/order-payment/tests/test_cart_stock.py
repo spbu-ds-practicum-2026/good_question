@@ -93,12 +93,13 @@ def test_after_stock_update_failpoint_rolls_back_cart_and_all_effects(system, de
     assert not replay and order["status"] == "PENDING_PAYMENT"
     with system.order_sessions() as session:
         assert session.get(m.Stock, "MILK").available == 2
-        assert count(session, m.Outbox) == count(session, m.Reservation) == 1
+        assert count(session, m.Reservation) == 1
+        assert count(session, m.Outbox) == 2
         success = {'stock': session.get(m.Stock, 'MILK').available,
                    'orders': count(session, m.Order), 'reserves': count(session, m.Reservation),
                    'keys': count(session, m.IdempotencyKey), 'outbox': count(session, m.Outbox)}
     demo.check('Повтор тем же ключом без failpoint: один заказ, остаток 2',
-               success, {'stock': 2, 'orders': 1, 'reserves': 1, 'keys': 1, 'outbox': 1})
+               success, {'stock': 2, 'orders': 1, 'reserves': 1, 'keys': 1, 'outbox': 2})
     demo.finish('Integration-1: атомарность')
 
 
