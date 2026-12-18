@@ -1,121 +1,84 @@
-# Frontend — Магазин «Семёрочка»
+# Frontend — «Семёрочка»
 
-Статический frontend на HTML, CSS и vanilla JavaScript. Не требует Node.js, npm или сборщика.
+Статический HTML/CSS/vanilla JS. Для production не нужны Node.js, npm и сборщик. Все API-запросы проходят через JWT Gateway по same-origin `/api`.
 
-## Запуск локально
+## Запуск с настоящим API
 
-Из этой папки:
-
-```bash
-python -m http.server 5500
-```
-
-Откройте `http://localhost:5500`.
-
-Для работы с API задайте `API_BASE_URL` в `config.js`. По умолчанию используется `/api`, чтобы запросы шли через reverse proxy/Gateway на том же origin.
-
-## Размещение в репозитории
-
-Папка проекта должна находиться здесь:
-
-```text
-services/frontend/
-```
-
-Ожидаемая структура:
-
-```text
-services/frontend/
-├── index.html
-├── styles.css
-├── config.js
-├── app.js
-├── Dockerfile
-├── nginx.conf
-└── README.md
-```
-
-## Интеграция с Backend
-
-Frontend должен обращаться **только к API Gateway**, а не напрямую к контейнерам Catalog/Order. Gateway проверяет JWT и передаёт доверенные `X-User-Id` и `X-User-Role`.
-
-| Действие UI | Сервис | Используемый маршрут в заготовке |
-|---|---|---|
-| Список, поиск, фильтры | Catalog | `GET /products?q=&category=&minPrice=&maxPrice=&limit=&offset=` |
-| Карточка товара | Catalog | `GET /products/{sku}` |
-| Создание товара | Catalog | `POST /products` |
-| Редактирование товара | Catalog | `PATCH /products/{sku}` |
-| Корзина | Order | `GET/POST/PATCH/DELETE /cart` (нужно согласовать и подключить, если корзина серверная) |
-| Оформление заказа | Order | `POST /orders` |
-| История заказов | Order | `GET /orders` |
-| Уведомления | Order | `GET /notifications` (нужно согласовать) |
-
-### Контракт Catalog, уже известный по реализации Catalog Service
-
-- `GET /products`: query-параметры `q`, `category`, `minPrice`, `maxPrice`, `limit`, `offset`.
-- `GET /products/{sku}`.
-- `GET /internal/products/{sku}/price` — внутренний маршрут для Order, frontend его не вызывает.
-- `POST /products`: `sku`, `name`, `category`, `price`, `currency`, `initial_stock`.
-- `PATCH /products/{sku}`.
-
-В коде список товаров ожидает массив или объект с `items`, `products` либо `results`. Если ваш Catalog возвращает другую форму JSON, измените `productList()` в `app.js`.
-
-### Что нужно согласовать с Максимом
-
-В предоставленном распределении задач не зафиксированы точные публичные маршруты и JSON-схемы Order API. Поэтому `/cart`, `/orders`, `/notifications` и payload оформления в `app.js` являются **предлагаемым контрактом**, а не утверждением, что такие endpoints уже реализованы.
-
-До интеграции согласовать:
-1. `GET/POST/PATCH/DELETE /cart` и форму позиции корзины.
-2. `POST /orders`: точную схему `items`, самовывоза и пользователя.
-3. `Idempotency-Key`: повтор после сетевого таймаута должен отправлять тот же ключ и тот же payload. В интерфейсе ключ сохраняется на повторной попытке до успешного ответа.
-4. `GET /orders`, `GET /orders/{id}` и `GET /notifications`.
-5. Статусы и структуру ответа заказа.
-
-### Важные замечания для интеграции
-
-- В `config.js` можно изменить `API_BASE_URL` и маршруты в `ROUTES`.
-- Не встраивайте секретные JWT в исходники. Для демо токен вводится вручную и хранится в `localStorage`; это упрощение, не production-аутентификация.
-- Сейчас корзина хранится в `localStorage`, а не в Order DB. Для серверной корзины заменить локальные операции на согласованные endpoints Order.
-- Начальный остаток отправляется в `POST /products` как `initial_stock`; Catalog Service вызывает Order Service самостоятельно. Frontend не должен напрямую вызывать `/internal/stock/initial`.
-- При создании товара и редактировании используются `POST /products` и `PATCH /products/{sku}`. Установка начального остатка предусмотрена только при создании.
-- Ошибки `401`, `403`, `409`, `422` и сетевые ошибки показываются пользователю сообщением.
-- Для production нужно настроить CORS либо same-origin reverse proxy. Рекомендуемый вариант — проксирование `/api` через Nginx/Gateway.
-
-## Docker
+Из корня проекта:
 
 ```bash
-docker build -t semerochka-frontend .
-docker run --rm -p 8080:80 semerochka-frontend
+docker compose up --build -d --wait
 ```
 
-Откройте `http://localhost:8080`.
+Откройте `http://127.0.0.1:8080`. Выдайте JWT:
 
-## Ручной QA-чек-лист
+```bash
+docker compose exec -T gateway python -m gateway.tokens user
+```
 
-- [ ] Каталог загружается.
-- [ ] Поиск, категория и диапазон цены фильтруют товары.
-- [ ] Пагинация работает.
-- [ ] Товар добавляется в корзину, количество меняется, товар удаляется.
-- [ ] Корзина переживает перезагрузку страницы.
-- [ ] Неавторизованный пользователь не может оформить заказ.
-- [ ] Повтор оформления после таймаута использует прежний `Idempotency-Key`.
-- [ ] Успешный заказ появляется в истории.
-- [ ] Недостаток остатка отображается как понятная ошибка.
-- [ ] При недоступности Catalog/Gateway интерфейс не зависает.
-- [ ] Администратор может создать и изменить товар.
-- [ ] Пользователь без admin-роли не может выполнять административные операции.
-- [ ] Ошибки `401`, `403`, `409`, `422` отображаются понятно.
+Для административного интерфейса:
 
-## Current Order API contract
+```bash
+docker compose exec -T gateway python -m gateway.tokens admin
+```
 
-This section supersedes earlier notes in this file that describe cart and notification routes as pending agreement. The routes are implemented in `services/order-payment/order_payment/orders/api.py`:
+Вставьте токен через «Войти». Роль для UI извлекается из JWT, но права и подпись проверяет сервер. «Выйти» очищает пользовательское состояние. JWT хранится в localStorage как упрощение учебного стенда, не как production-рекомендация по аутентификации.
 
-- Cart: `GET /cart`, `POST /cart/items`, `PUT /cart/items/{sku}`, `DELETE /cart/items/{sku}`.
-- Orders: `POST /orders` with `Idempotency-Key`, `GET /orders`, `GET /orders/{order_id}`.
-- History: `GET /orders/{order_id}/history`.
-- Notifications: `GET /notifications`.
-- Stock: `GET /stock/{sku}`; admins change order status through `PATCH /admin/orders/{order_id}/status`.
+Python http.server подходит для просмотра ассетов и mock-браузерных тестов, но **не проксирует `/api`**. Для ручной работы с настоящим API используйте nginx из Compose.
 
-The cart is stored by Order Service. Catalog Service synchronizes initial stock when a product is created. The frontend calls the Gateway and does not call `/internal/*` routes.
+## Реализованные действия
 
-API and business behavior are covered by tests in `services/*/tests`. Docker Compose end-to-end scenarios are available as `bash scripts/demo.sh auth`, `bash scripts/demo.sh catalog-outage`, and `bash scripts/demo.sh broker-outage`.
+| Действие | Маршрут Gateway |
+|---|---|
+| Поиск/фильтры/список | `GET /products` |
+| Карточка | `GET /products/{sku}` + `GET /stock/{sku}` |
+| Серверная корзина | `GET /cart`, `POST /cart/items`, `PUT/DELETE /cart/items/{sku}` |
+| Самовывоз/имитация оплаты | `POST /orders` с `Idempotency-Key`, тело `{pickup_point,payment_mode}` |
+| Заказы и детали | `GET /orders`, `GET /orders/{id}`, `GET /orders/{id}/history` |
+| Уведомления | `GET /notifications` |
+| Метаданные товара (admin) | `POST /products`, `PATCH /products/{sku}` |
+| Доступный остаток (admin) | `PUT /stock/{sku}` с `{quantity,expected_available}` |
+| Статусы (admin) | `PATCH /admin/orders/{id}/status` |
+
+API base/маршруты задаются в `config.js`, подключённом до `app.js`.
+
+Корзина хранится только в Order DB. Метаданные и цены Catalog — в целых рублях; суммы и цены строк Order — в копейках. UI конвертирует только Order-суммы. Добавление в корзину проверяет остаток, но не резервирует его; окончательная проверка при checkout.
+
+При неоднозначной ошибке оформления сохраняются ключ и неизменяемое тело в `sem_checkout:<sub>`. Действие «Повторить оформление» доступно даже после reload и с пустой корзиной. Не удаляйте эту запись, чтобы «повторить с новым ключом»: исходный заказ мог уже быть создан. После успешного ответа она удаляется.
+
+Оформленные позиции удаляются сервером сразу при создании заказа, не после оплаты. Последующее добавление того же SKU не будет затронуто оплатой предыдущего заказа.
+
+## Тесты
+
+Из корня проекта, без внешних зависимостей:
+
+```bash
+node --test services/frontend/tests/app.test.cjs
+```
+
+Браузерные тесты в Chromium (mock API, Node/npm/Python нужны только тестам):
+
+```bash
+npm --prefix services/frontend install
+```
+
+```bash
+npm --prefix services/frontend exec -- playwright install chromium
+```
+
+```bash
+npm --prefix services/frontend run test:browser
+```
+
+Полная инструкция по backend E2E, PostgreSQL/RabbitMQ, отказам и UI: [docs/testing.md](../../docs/testing.md). Карта реализации: [docs/changes.md](../../docs/changes.md).
+
+## Ручной чек-лист
+
+- Войти пользователем, открыть карточку, проверить цену и доступный остаток.
+- Добавить/изменить/удалить позицию, обновить страницу: корзина берётся с сервера.
+- Попытаться добавить больше остатка: видна серверная ошибка, количество не увеличивается локально.
+- Оформить самовывоз; проверить пустую корзину, сумму, оплаченный статус после обновления, детали и уведомления.
+- Переключить JWT на другого пользователя: чужая корзина/заказы не отображаются.
+- Войти администратором: создать товар с initial_stock, изменить метаданные, отдельно скорректировать доступный остаток.
+- Перевести оплаченный заказ в «Готов к выдаче», затем «Выдан». Backend отклоняет отмену оплаченного заказа и ручную установку PAID.
+- В тестовом окружении проверить повтор после потерянного ответа и reload (автоматические Node/Playwright тесты).
