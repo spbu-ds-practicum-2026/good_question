@@ -7,7 +7,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
 token() { dc exec -T gateway python -m gateway.tokens "$@"; }
 json_expect() {
-    python - "$response" "$1" <<'PY'
+    python3 - "$response" "$1" <<'PY'
 import json
 import sys
 
@@ -36,28 +36,10 @@ expect_http() {
     fi
 }
 
-primary_service() {
-    local node role
-    for node in orders-patroni-1 orders-patroni-2 orders-patroni-3; do
-        role=$(dc exec -T "$node" curl -fsS http://127.0.0.1:8008/patroni | python -c 'import json,sys; print(json.load(sys.stdin)["role"])' 2>/dev/null || true)
-        if [[ $role == primary ]]; then
-            printf '%s\n' "$node"
-            return 0
-        fi
-    done
-    fail "Не удалось определить primary Patroni"
-}
-
 orders_sql() {
-<<<<<<< HEAD
-    local leader
-    leader=$(primary_service)
-    dc exec -T "$leader" psql -X -qAt -v ON_ERROR_STOP=1 -v "order_id=$order_id" -U postgres -d orders
-=======
     dc exec -T -e PGPASSWORD=demo -e PGTARGETSESSIONATTRS=read-write -e PGCONNECT_TIMEOUT=2 \
         payments-db psql -X -qAt -v ON_ERROR_STOP=1 -v "order_id=$order_id" \
         -h orders-patroni-1,orders-patroni-2,orders-patroni-3 -U demo -d orders
->>>>>>> origin/main
 }
 
 poll() {
@@ -80,7 +62,7 @@ SQL
 
 paid_order() {
     curl -fsS --max-time 8 -H "$user_header" "$base/orders/$order_id" |
-        python -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "PAID")' >/dev/null
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "PAID")' >/dev/null
 }
 
 catalog_available() {
@@ -198,7 +180,7 @@ case "$1" in
         expect_http 201 /orders -H "$user_header" -H "Content-Type: application/json" \
             -H "Idempotency-Key: demo-$demo_id" \
             --data '{"pickup_point":"shop-1","payment_mode":"success"}'
-        order_id=$(python -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["id"])' "$response")
+        order_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["id"])' "$response")
         json_expect payment_pending
         say "Заказ $order_id создан; ждём фиксацию неудачной попытки публикации в Outbox"
         poll pending_outbox
@@ -223,6 +205,6 @@ SQL
         dc start orders-consumer
         recovery=
         say "Повтор payment.completed ($duplicate_id) обработан один раз. Состояние заказа:"
-        python -m json.tool <<<"$before"
+        python3 -m json.tool <<<"$before"
         ;;
 esac
