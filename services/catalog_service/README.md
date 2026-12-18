@@ -41,6 +41,8 @@ Catalog делает ограниченное число повторов с т�
 
 ## API
 
+Сводный контракт публичных маршрутов Gateway и API сервисов приведён в [docs/api.md](../../docs/api.md).
+
 | Метод | Путь | Назначение | Доступ |
 |---|---|---|---|
 | GET | `/health/live` | Проверка процесса | публичный |
@@ -93,6 +95,7 @@ pytest -q
 - `CATALOG_DATABASE_URL` — отдельная PostgreSQL Catalog DB.
 - `PORT` — порт сервиса, по умолчанию 8001.
 - `AUTO_CREATE_SCHEMA` — создание таблиц при старте для демо; SQL миграция лежит в `migrations/001_create_products.sql`.
+- PostgreSQL миграция `migrations/002_products_name_trgm.sql` включает `pg_trgm` и GIN-индекс для ускорения поиска названия по подстроке. Применяется после базовой миграции.
 - `ORDER_SERVICE_URL` — адрес Order Service.
 - `ORDER_INITIAL_STOCK_PATH` — шаблон пути установки начального остатка.
 - `ORDER_TIMEOUT` — таймаут вызова Order Service, по умолчанию 2 секунды.

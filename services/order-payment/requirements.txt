@@ -3,7 +3,7 @@
 # Ограничения версий совпадают с runtime-зависимостями pyproject.toml.
 
 fastapi>=0.115,<1          # HTTP API и валидация запросов
-uvicorn>=0.34,<1          # Обязателен для запуска Order API и Payment API
+uvicorn>=0.34,<0.35       # CLI entrypoint uvicorn.main:main
 sqlalchemy>=2.0.38,<3     # Работа с моделями и транзакциями БД
 psycopg[binary]>=3.2,<4    # Драйвер PostgreSQL
 httpx>=0.28,<1            # REST-запросы к Catalog Service

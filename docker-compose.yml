@@ -13,7 +13,7 @@ x-order-image: &order-image
   build: ./services/order-payment
 
 x-orders-env: &orders-env
-  ORDERS_DATABASE_URL: postgresql+psycopg://demo:demo@orders-pgbouncer:5432/orders
+  ORDERS_DATABASE_URL: "postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1%2Corders-patroni-2%2Corders-patroni-3&port=5432%2C5432%2C5432&target_session_attrs=read-write&sslmode=require"
   CATALOG_URL: http://catalog:8001
   RABBITMQ_URL: amqp://demo:demo@rabbitmq:5672/%2F
 
@@ -27,12 +27,21 @@ x-catalog-image: &catalog-image
   environment:
     CATALOG_DATABASE_URL: postgresql+psycopg://demo:demo@catalog-db:5432/catalog
     ORDER_SERVICE_URL: http://order-api:8002
+    ORDER_TIMEOUT: 20
+    ORDER_RETRIES: 2
 
 x-http-health: &http-health
   interval: 2s
   timeout: 3s
   retries: 25
   start_period: 5s
+
+x-patroni-health: &patroni-health
+  test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8008/health"]
+  interval: 3s
+  timeout: 3s
+  retries: 40
+  start_period: 30s
 
 x-order-worker: &order-worker
   <<: *order-image
@@ -63,12 +72,32 @@ services:
     environment: {POSTGRES_USER: demo, POSTGRES_PASSWORD: demo, POSTGRES_DB: orders}
     volumes: [orders-data:/var/lib/postgresql/data]
 
-  orders-etcd:
+  orders-etcd-1:
     image: quay.io/coreos/etcd:v3.5.17
-    command: ["/usr/local/bin/etcd", "--name=orders-etcd", "--data-dir=/etcd-data", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd:2379"]
-    volumes: [orders-etcd-data:/etcd-data]
+    command: ["/usr/local/bin/etcd", "--name=orders-etcd-1", "--data-dir=/etcd-data", "--enable-v2=true", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd-1:2379", "--initial-cluster=orders-etcd-1=http://orders-etcd-1:2380,orders-etcd-2=http://orders-etcd-2:2380,orders-etcd-3=http://orders-etcd-3:2380", "--initial-advertise-peer-urls=http://orders-etcd-1:2380", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-cluster-state=new"]
+    volumes: [orders-etcd-1-data:/etcd-data]
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  orders-etcd-2:
+    image: quay.io/coreos/etcd:v3.5.17
+    command: ["/usr/local/bin/etcd", "--name=orders-etcd-2", "--data-dir=/etcd-data", "--enable-v2=true", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd-2:2379", "--initial-cluster=orders-etcd-1=http://orders-etcd-1:2380,orders-etcd-2=http://orders-etcd-2:2380,orders-etcd-3=http://orders-etcd-3:2380", "--initial-advertise-peer-urls=http://orders-etcd-2:2380", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-cluster-state=new"]
+    volumes: [orders-etcd-2-data:/etcd-data]
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  orders-etcd-3:
+    image: quay.io/coreos/etcd:v3.5.17
+    command: ["/usr/local/bin/etcd", "--name=orders-etcd-3", "--data-dir=/etcd-data", "--enable-v2=true", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd-3:2379", "--initial-cluster=orders-etcd-1=http://orders-etcd-1:2380,orders-etcd-2=http://orders-etcd-2:2380,orders-etcd-3=http://orders-etcd-3:2380", "--initial-advertise-peer-urls=http://orders-etcd-3:2380", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-cluster-state=new"]
+    volumes: [orders-etcd-3-data:/etcd-data]
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -76,33 +105,35 @@ services:
   orders-patroni-1:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-1
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-1:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-1:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd-1:2379,orders-etcd-2:2379,orders-etcd-3:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-1:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgdata/pgroot, SPILO_CONFIGURATION: '{"postgresql":{"connect_address":"orders-patroni-1:5432"},"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    volumes: [orders-pgdata-1:/home/postgres/pgdata/pgroot]
+    healthcheck: *patroni-health
+    depends_on: {orders-etcd-1: {condition: service_healthy}, orders-etcd-2: {condition: service_healthy}, orders-etcd-3: {condition: service_healthy}}
 
   orders-patroni-2:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-2
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-2:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-2:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd-1:2379,orders-etcd-2:2379,orders-etcd-3:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-2:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgdata/pgroot, SPILO_CONFIGURATION: '{"postgresql":{"connect_address":"orders-patroni-2:5432"},"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    volumes: [orders-pgdata-2:/home/postgres/pgdata/pgroot]
+    healthcheck: *patroni-health
+    depends_on: {orders-etcd-1: {condition: service_healthy}, orders-etcd-2: {condition: service_healthy}, orders-etcd-3: {condition: service_healthy}}
 
   orders-patroni-3:
     image: ghcr.io/zalando/spilo-17:4.0-p3
     hostname: orders-patroni-3
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-3:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-3:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
-
-  orders-haproxy:
-    image: haproxy:3.0-alpine
-    volumes: [./deploy/patroni/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]
-    depends_on: [orders-patroni-1, orders-patroni-2, orders-patroni-3]
+    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd-1:2379,orders-etcd-2:2379,orders-etcd-3:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-3:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgdata/pgroot, SPILO_CONFIGURATION: '{"postgresql":{"connect_address":"orders-patroni-3:5432"},"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
+    volumes: [orders-pgdata-3:/home/postgres/pgdata/pgroot]
+    healthcheck: *patroni-health
+    depends_on: {orders-etcd-1: {condition: service_healthy}, orders-etcd-2: {condition: service_healthy}, orders-etcd-3: {condition: service_healthy}}
 
   orders-pgbouncer:
     image: edoburu/pgbouncer:v1.24.1-p1
-    environment: {DATABASE_URL: postgres://demo:demo@orders-haproxy:5432/orders, AUTH_TYPE: plain, POOL_MODE: transaction, MAX_CLIENT_CONN: 500}
-    depends_on: [orders-haproxy]
+    environment:
+      DATABASE_URL: "postgres://demo:demo@orders-patroni-1:5432,orders-patroni-2:5432,orders-patroni-3:5432/orders?target_session_attrs=read-write"
+      AUTH_TYPE: plain
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 500
+    depends_on: [orders-patroni-1, orders-patroni-2, orders-patroni-3]
 
   payments-db:
     <<: *postgres
@@ -135,7 +166,9 @@ services:
     command: ["python", "-m", "order_payment.cli", "migrate", "orders"]
     environment: *orders-env
     depends_on:
-      orders-pgbouncer: {condition: service_started}
+      orders-patroni-1: {condition: service_healthy}
+      orders-patroni-2: {condition: service_healthy}
+      orders-patroni-3: {condition: service_healthy}
 
   payments-migrate:
     <<: *order-image
@@ -240,9 +273,14 @@ networks:
 volumes:
   catalog-data:
   orders-data:
-  orders-etcd-data:
+  orders-etcd-1-data:
+  orders-etcd-2-data:
+  orders-etcd-3-data:
   orders-ha-1:
   orders-ha-2:
   orders-ha-3:
+  orders-pgdata-1:
+  orders-pgdata-2:
+  orders-pgdata-3:
   payments-data:
   rabbitmq-data:
