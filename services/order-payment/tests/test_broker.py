@@ -35,6 +35,7 @@ def isolated_broker(monkeypatch):
     queues = {
         f"{prefix}.orders": ("payment.completed", "payment.failed"),
         f"{prefix}.payments": ("payment.requested", "payment.refund.requested"),
+        f"{prefix}.status": ("order.status.changed",),
     }
     monkeypatch.setattr(broker, "EXCHANGE", f"{prefix}.events")
     monkeypatch.setattr(broker, "DEAD_EXCHANGE", f"{prefix}.dead.exchange")
@@ -82,15 +83,21 @@ def test_full_outbox_pipeline_with_duplicate_delivery(isolated_broker, system):
 
     settings, payment_queue = isolated_broker
     order_queue = next(q for q, keys in broker.QUEUES.items() if "payment.completed" in keys)
+    status_queue = next(q for q, keys in broker.QUEUES.items() if "order.status.changed" in keys)
     publisher = broker.RabbitPublisher(settings)
     system.orders.initialize_stock("MILK", 1)
     system.orders.change_cart("u", "MILK", 1)
     order, _ = system.orders.checkout("u", "real-broker", Checkout(pickup_point="shop-1"))
     assert relay_once(system.order_sessions, orders.Outbox, publisher)
+    assert relay_once(system.order_sessions, orders.Outbox, publisher)
     assert broker.consume_once(settings, payment_queue, system.payments.handle)
+    status_events = []
+    assert broker.consume_once(settings, status_queue, status_events.append)
 
     with system.order_sessions() as session:
-        row = session.scalar(select(orders.Outbox))
+        row = session.scalar(select(orders.Outbox).where(
+            orders.Outbox.event_type == "payment.requested"
+        ))
         publisher.publish(row.body, row.event_type, row.event_id)
     assert broker.consume_once(settings, payment_queue, system.payments.handle)
     assert relay_once(system.payment_sessions, payments.Outbox, publisher)
@@ -103,6 +110,11 @@ def test_full_outbox_pipeline_with_duplicate_delivery(isolated_broker, system):
         assert session.scalar(select(func.count()).select_from(payments.Outbox)) == 1
     assert broker.consume_once(settings, order_queue, system.orders.handle_payment)
     assert system.orders.get_order(order["id"], "u")["status"] == "PAID"
+    assert relay_once(system.order_sessions, orders.Outbox, publisher)
+    assert not relay_once(system.order_sessions, orders.Outbox, publisher)
+    assert broker.consume_once(settings, status_queue, status_events.append)
+    assert [event.data.status for event in status_events] == ["PENDING_PAYMENT", "PAID"]
+    assert all(str(event.data.order_id) == order["id"] for event in status_events)
     assert system.orders.cart("u")["items"] == []
     with system.order_sessions() as session:
         assert session.get(orders.Stock, "MILK").available == 0
@@ -122,7 +134,9 @@ def test_commit_before_ack_redelivers_without_second_effect(isolated_broker, sys
     system.orders.change_cart('u', 'MILK', 1)
     order, _ = system.orders.checkout('u', 'ack-lost', Checkout(pickup_point='shop-1'))
     with system.order_sessions() as session:
-        command = Event.model_validate(session.scalar(select(m.Outbox)).body)
+        command = Event.model_validate(session.scalar(select(m.Outbox).where(
+            m.Outbox.event_type == "payment.requested"
+        )).body)
     system.payments.handle(command)
     with system.payment_sessions() as session:
         result = Event.model_validate(session.scalar(select(payments.Outbox)).body)

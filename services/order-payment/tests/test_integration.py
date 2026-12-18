@@ -66,6 +66,10 @@ def test_migrations_are_repeatable_and_match_models(system):
             assert {c.name for c in table.columns} == {
                 col["name"] for col in inspector.get_columns(table.name)
             }
+        if service == "orders":
+            assert "ix_idempotency_keys_created_at" in {
+                index["name"] for index in inspector.get_indexes("idempotency_keys")
+            }
 
 
 def test_atomic_order_and_reservation(system):
@@ -79,7 +83,12 @@ def test_atomic_order_and_reservation(system):
         now = session.scalar(select(func.clock_timestamp()))
         remaining = (session.get(m.Order, order["id"]).expires_at - now).total_seconds()
         assert 890 < remaining <= 900
-        assert pending_count(session, m.Outbox) == 1
+        assert pending_count(session, m.Outbox) == 2
+    events = outbox_events(system.order_sessions, m.Outbox)
+    status_event = next(e for e in events if e.event_type == "order.status.changed")
+    assert str(status_event.data.order_id) == order["id"]
+    assert status_event.data.status == "PENDING_PAYMENT"
+    assert status_event.data.reason == "checkout"
 
 
 def test_insufficient_stock_rolls_back_all_products(system):
@@ -289,7 +298,8 @@ def test_payment_checks_deadline_without_expiry_worker(system):
 def test_expiry_racing_payment_is_serialized(system, demo):
     prepare(system)
     order = checkout(system)
-    command = outbox_events(system.order_sessions, m.Outbox)[0]
+    command = next(e for e in outbox_events(system.order_sessions, m.Outbox)
+                   if e.event_type == "payment.requested")
     system.payments.handle(command)
     result = outbox_events(system.payment_sessions, pm.Outbox)[0]
     expire_order(system, order["id"])
@@ -389,7 +399,8 @@ def test_stock_initialization_is_idempotent_after_reservation(system):
 def test_invalid_payment_rolls_back_inbox(system):
     prepare(system)
     order = checkout(system)
-    command = outbox_events(system.order_sessions, m.Outbox)[0]
+    command = next(e for e in outbox_events(system.order_sessions, m.Outbox)
+                   if e.event_type == "payment.requested")
     invalid = Event(
         event_type="payment.completed", data=command.data.model_copy(update={"amount": 1})
     )
@@ -428,7 +439,8 @@ def test_empty_cart_does_not_create_order(system):
 def test_refund_before_payment_prevents_future_charge(system):
     prepare(system)
     checkout(system)
-    command = outbox_events(system.order_sessions, m.Outbox)[0]
+    command = next(e for e in outbox_events(system.order_sessions, m.Outbox)
+                   if e.event_type == "payment.requested")
     refund = Event(event_type="payment.refund.requested", data=command.data)
     system.payments.handle(refund)
     system.payments.handle(command)
@@ -452,16 +464,36 @@ def test_outbox_failure_and_recovery_keeps_same_event_id(system):
     publisher = Publisher()
     assert relay_once(system.order_sessions, m.Outbox, publisher)
     with system.order_sessions.begin() as session:
-        row = session.scalar(select(m.Outbox))
+        row = session.scalar(select(m.Outbox).where(m.Outbox.attempts == 1))
         assert row.published_at is None
         assert row.attempts == 1
         original_id = row.event_id
         row.next_attempt_at = utcnow() - timedelta(seconds=1)
     publisher.broken = False
     assert relay_once(system.order_sessions, m.Outbox, publisher)
-    assert publisher.sent[0][1] == original_id
+    assert relay_once(system.order_sessions, m.Outbox, publisher)
+    assert str(original_id) in {event_id for _, event_id in publisher.sent}
     with system.order_sessions() as session:
         assert pending_count(session, m.Outbox) == 0
+
+
+def test_idempotency_cleanup_removes_only_expired_keys(system):
+    prepare(system)
+    old_order = checkout(system, key="old")
+    system.orders.change_cart("u", "MILK", 1)
+    recent_order = checkout(system, key="recent")
+    with system.order_sessions.begin() as session:
+        session.execute(update(m.IdempotencyKey).where(m.IdempotencyKey.key == "old").values(
+            created_at=func.clock_timestamp() - timedelta(hours=25)
+        ))
+
+    assert system.orders.cleanup_idempotency_keys() == 1
+    assert system.orders.cleanup_idempotency_keys() == 0
+    with system.order_sessions() as session:
+        assert session.get(m.IdempotencyKey, ("u", "old")) is None
+        assert session.get(m.IdempotencyKey, ("u", "recent")) is not None
+        assert session.get(m.Order, old_order["id"]) is not None
+    assert system.orders.checkout("u", "recent", REQUEST) == (recent_order, True)
 
 
 def test_api_cart_orders_history_and_ownership(system):

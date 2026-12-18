@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from order_payment.messaging import Event, PaymentData, enqueue
+from order_payment.messaging import Event, OrderStatusData, PaymentData, enqueue
 from order_payment.orders import models as m
 from order_payment.shared import DomainError, InvalidEvent, advisory_lock, process_once
 
@@ -212,6 +212,17 @@ class OrderService:
                 message=f"Заказ {order.id}: {order.status} ({reason})",
             )
         )
+        enqueue(session, m.Outbox, Event(
+            event_type="order.status.changed",
+            data=OrderStatusData(order_id=order.id, status=order.status, reason=reason),
+        ))
+
+    def cleanup_idempotency_keys(self) -> int:
+        with self.sessions.begin() as session:
+            result = session.execute(delete(m.IdempotencyKey).where(
+                m.IdempotencyKey.created_at < func.clock_timestamp() - timedelta(hours=24)
+            ))
+            return result.rowcount
 
     @staticmethod
     def _serialize(session, order) -> dict:
