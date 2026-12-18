@@ -12,7 +12,7 @@ from catalog_service.clients.order_client import (
     OrderStockClient,
 )
 from catalog_service.config import Settings
-from catalog_service.database import Base, make_sessions
+from catalog_service.database import create_schema, make_sessions
 from catalog_service.errors import DomainError, install_errors
 from catalog_service.models import Product
 from catalog_service.schemas import (
@@ -40,7 +40,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if settings.auto_create_schema:
-            Base.metadata.create_all(engine)
+            create_schema(engine)
         yield
         if owns_engine and engine is not None:
             engine.dispose()
@@ -116,9 +116,14 @@ def create_app(
         user: Annotated[Principal, Depends(principal)],
     ):
         require_admin(user)
+        if session.bind.dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:sku, 0))"),
+                            {"sku": f"product:{payload.sku}"})
         product = session.get(Product, payload.sku)
-        if product is not None and product.is_active:
-            raise DomainError(409, "product_already_exists", "Товар с таким SKU уже существует")
+        if product is not None and (
+            product.name, product.category, product.price, product.currency
+        ) != (payload.name, payload.category, payload.price, payload.currency):
+            raise DomainError(409, "product_payload_conflict", "SKU уже используется с другими данными")
 
         if product is None:
             product = Product(
@@ -130,29 +135,21 @@ def create_app(
                 is_active=False,
             )
             session.add(product)
-            session.commit()
-        else:
-            # A previous attempt may have timed out after Order Service committed the stock.
-            # Repeating the same PUT for this SKU preserves the stock originally set.
-            if (product.name, product.category, product.price, product.currency) != (
-                payload.name, payload.category, payload.price, payload.currency
-            ):
-                raise DomainError(409, "pending_product_payload_conflict", "Для незавершённого SKU повторите исходные данные")
 
+        # Release the SKU lock/connection before calling another service.
+        session.commit()
+        try:
+            order_client.set_initial_stock(payload.sku, payload.initial_stock)
+        except OrderServiceUnavailable:
+            raise DomainError(
+                503, "order_service_unavailable",
+                "Не удалось подтвердить начальный остаток; повторите тот же запрос.",
+            )
+        except OrderServiceRejected as exc:
+            status_code = exc.status_code if exc.status_code in {409, 422} else 502
+            raise DomainError(status_code, "initial_stock_rejected",
+                              "Order Service отклонил установку начального остатка")
         if not product.is_active:
-            try:
-                order_client.set_initial_stock(payload.sku, payload.initial_stock)
-            except OrderServiceUnavailable:
-                raise DomainError(
-                    503, "order_service_unavailable",
-                    "Не удалось подтвердить начальный остаток в Order Service; товар сохранён как неактивный. Повторите тот же запрос.",
-                )
-            except OrderServiceRejected as exc:
-                status_code = exc.status_code if exc.status_code in {409, 422} else 502
-                raise DomainError(
-                    status_code, "initial_stock_rejected",
-                    "Order Service отклонил установку начального остатка",
-                )
             product.is_active = True
             session.commit()
 

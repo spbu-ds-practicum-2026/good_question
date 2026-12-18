@@ -14,12 +14,17 @@ class FakeOrderClient:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.initial = {}
 
     def set_initial_stock(self, sku: str, quantity: int):
         self.calls.append((sku, quantity))
         if self.fail:
             from catalog_service.clients.order_client import OrderServiceUnavailable
             raise OrderServiceUnavailable
+        if sku in self.initial and self.initial[sku] != quantity:
+            from catalog_service.clients.order_client import OrderServiceRejected
+            raise OrderServiceRejected(409)
+        self.initial[sku] = quantity
 
 
 def make_client():
@@ -65,7 +70,14 @@ def test_initial_stock_is_confirmed_before_product_becomes_visible():
         "price": 50, "initial_stock": 7,
     })
     assert response.status_code == 503
-    assert client.get("/products/BREAD-01").status_code == 404
+    hidden = client.get('/products/BREAD-01').status_code
+    assert hidden == 404
+    if os.environ.get('DEMO_MODE') == '1':
+        from demo_support import get_presenter
+        get_presenter().text('Контрактный этап с FakeOrderClient и SQLite; это НЕ отказ живого Order.')
+        get_presenter().check('Catalog скрывает товар без подтверждения начального остатка',
+                              {'create_HTTP': response.status_code, 'get_product_HTTP': hidden},
+                              {'create_HTTP': 503, 'get_product_HTTP': 404})
 
     order.fail = False
     response = client.post("/products", headers=admin_headers(), json={
@@ -74,6 +86,11 @@ def test_initial_stock_is_confirmed_before_product_becomes_visible():
     })
     assert response.status_code == 201
     assert client.get("/products/BREAD-01").status_code == 200
+    if os.environ.get('DEMO_MODE') == '1':
+        get_presenter().check('После подтверждения начального остатка товар стал видимым',
+                              {'create_HTTP': response.status_code,
+                               'get_product_HTTP': client.get('/products/BREAD-01').status_code},
+                              {'create_HTTP': 201, 'get_product_HTTP': 200})
     assert order.calls == [("BREAD-01", 7), ("BREAD-01", 7)]
 
 
@@ -82,3 +99,16 @@ def test_admin_required_and_validation():
     payload = {"sku": "EGG-01", "name": "Яйца", "category": "Яйца", "price": -1}
     assert client.post("/products", json=payload).status_code == 401
     assert client.post("/products", headers=admin_headers(), json=payload).status_code == 422
+
+
+def test_repeated_product_creation_preserves_initial_stock_contract():
+    client, order = make_client()
+    payload = {"sku":"P2", "name":"Товар", "category":"Тест", "price":20, "initial_stock":20}
+    assert client.post('/products', headers=admin_headers(), json=payload).status_code == 201
+    assert client.post('/products', headers=admin_headers(), json=payload).status_code == 201
+    assert order.calls == [('P2',20), ('P2',20)]
+    assert client.post('/products', headers=admin_headers(),
+                       json={**payload, 'initial_stock':21}).status_code == 409
+    assert client.post('/products', headers=admin_headers(),
+                       json={**payload, 'name':'Другой'}).status_code == 409
+    assert client.get('/products').json()['total'] == 1

@@ -83,7 +83,8 @@ def test_atomic_order_and_reservation(system):
 
 
 def test_insufficient_stock_rolls_back_all_products(system):
-    prepare(system, quantity=2, stock=1)
+    prepare(system, quantity=2, stock=2)
+    system.orders.set_stock("MILK", 1, expected_available=2)
     system.orders.initialize_stock("BREAD", 2)
     system.orders.change_cart("u", "BREAD", 1)
     with pytest.raises(DomainError) as exc:
@@ -113,6 +114,7 @@ def test_error_after_decrement_rolls_back_transaction(system):
     finally:
         sa_event.remove(engine, "before_cursor_execute", fail_outbox)
     assert stock(system) == 10
+    assert system.orders.cart('u')['items'][0]['quantity'] == 1
     with system.order_sessions() as session:
         for model in [m.Order, m.Reservation, m.IdempotencyKey, m.Outbox]:
             assert session.scalar(select(func.count()).select_from(model)) == 0
@@ -120,35 +122,39 @@ def test_error_after_decrement_rolls_back_transaction(system):
 
 
 def test_parallel_orders_cannot_oversell(system):
-    prepare(system, "a", stock=1)
-    prepare(system, "b", stock=1)
-    barrier = Barrier(2)
+    users = [f"u{i}" for i in range(10)]
+    for user in users:
+        prepare(system, user, stock=5)
+    barrier = Barrier(10)
 
     def attempt(user):
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=10)
         try:
             return system.orders.checkout(user, user, REQUEST)[0]["id"]
         except DomainError as exc:
             assert exc.code == "insufficient_stock"
             return None
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(attempt, ["a", "b"]))
-    assert sum(result is not None for result in results) == 1
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(attempt, users))
+    assert sum(result is not None for result in results) == 5
     assert stock(system) == 0
+    with system.order_sessions() as session:
+        assert session.scalar(select(func.count()).select_from(m.Order)) == 5
+        assert session.scalar(select(func.sum(m.Reservation.quantity))) == 5
 
 
 def test_concurrent_same_key_creates_one_order(system):
     prepare(system)
-    barrier = Barrier(2)
+    barrier = Barrier(8)
 
     def attempt(_):
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=10)
         return system.orders.checkout("u", "same", REQUEST)[0]
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(attempt, range(2)))
-    assert results[0] == results[1]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, range(8)))
+    assert all(result == results[0] for result in results)
     assert stock(system) == 9
     with system.order_sessions() as session:
         assert session.scalar(select(func.count()).select_from(m.Order)) == 1
@@ -280,13 +286,15 @@ def test_payment_checks_deadline_without_expiry_worker(system):
     assert stock(system) == 10
 
 
-def test_expiry_racing_payment_is_serialized(system):
+def test_expiry_racing_payment_is_serialized(system, demo):
     prepare(system)
     order = checkout(system)
     command = outbox_events(system.order_sessions, m.Outbox)[0]
     system.payments.handle(command)
     result = outbox_events(system.payment_sessions, pm.Outbox)[0]
     expire_order(system, order["id"])
+    demo.evidence('Подготовка конкурентных обработчиков', orderId=order['id'], paymentEvent=str(result.event_id), deadline='уже истёк')
+    demo.check('Перед гонкой товар зарезервирован: из 10 доступно 9', stock(system), 9)
     barrier = Barrier(2)
 
     def expire():
@@ -303,12 +311,43 @@ def test_expiry_racing_payment_is_serialized(system):
             future.result(timeout=15)
     assert stock(system) == 10
     assert system.orders.get_order(order["id"], "u")["refund_requested"]
+    with system.order_sessions() as session:
+        final = {'status': session.get(m.Order, order['id']).status,
+                 'reserve': session.get(m.Reservation, (order['id'], 'MILK')).status,
+                 'refund_commands': session.scalar(select(func.count()).select_from(m.Outbox).where(
+                     m.Outbox.event_type == 'payment.refund.requested'))}
+    final['available'] = stock(system)
+    demo.check('Два обработчика завершились согласованно: CANCELLED/RELEASED, один возврат',
+               final, {'status': 'CANCELLED', 'reserve': 'RELEASED', 'refund_commands': 1, 'available': 10})
+    demo.finish('Integration-6A: конкурентная обработка истёкшего заказа')
+
+
+def test_payment_wins_before_deadline_and_expiry_never_releases_consumed(system, demo):
+    prepare(system)
+    order = checkout(system)
+    complete(system, order)
+    expire_order(system, order['id'])
+    assert system.orders.expire() == 0
+    assert stock(system) == 9
+    with system.order_sessions() as session:
+        assert session.get(m.Order, order['id']).status == 'PAID'
+        assert session.get(m.Reservation, (order['id'], 'MILK')).status == 'CONSUMED'
+        assert session.scalar(select(func.count()).select_from(m.Notification)) == 2
+        final = {'status': session.get(m.Order, order['id']).status,
+                 'reserve': session.get(m.Reservation, (order['id'], 'MILK')).status,
+                 'notifications': session.scalar(select(func.count()).select_from(m.Notification))}
+    demo.text('Ветка B детерминирована: оплата зафиксирована ДО истечения; затем запускается expiry.')
+    demo.check('Поздний expiry не возвращает уже проданный товар',
+               {**final, 'available': stock(system), 'expired_again': system.orders.expire()},
+               {'status': 'PAID', 'reserve': 'CONSUMED', 'notifications': 2, 'available': 9, 'expired_again': 0})
+    demo.finish('Integration-6B: оплата раньше expiry')
 
 
 def test_modified_cart_lines_survive_payment(system):
     prepare(system)
     order = checkout(system)
     system.orders.change_cart("u", "MILK", 3)
+    system.orders.initialize_stock("BREAD", 10)
     system.orders.change_cart("u", "BREAD", 2)
     complete(system, order)
     assert {i["sku"]: i["quantity"] for i in system.orders.cart("u")["items"]} == {

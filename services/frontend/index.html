@@ -13,10 +13,12 @@
     <nav class="main-nav" aria-label="Основная навигация">
       <button class="nav-link active" data-view="catalog">Каталог</button>
       <button class="nav-link" data-view="orders">Мои заказы</button>
+      <button class="nav-link" data-view="notifications">Уведомления</button>
       <button class="nav-link" data-view="admin">Администратор</button>
     </nav>
     <div class="top-actions">
       <button id="loginButton" class="button button-ghost">Войти</button>
+      <button id="logoutButton" class="button button-ghost hidden">Выйти</button>
       <button class="button button-primary cart-open" data-view="cart">Корзина <span id="cartCount" class="count">0</span></button>
     </div>
   </header>
@@ -41,12 +43,19 @@
 
     <section id="cartView" class="view hidden">
       <div class="section-heading"><div><p class="eyebrow">ВАШ ВЫБОР</p><h1>Корзина</h1></div><button class="button button-ghost" data-view="catalog">← Продолжить покупки</button></div>
+      <div id="cartMessage" class="notice hidden" role="alert"></div>
+      <div id="pendingCheckout" class="notice hidden"><p>Ответ на оформление не подтверждён. Повтор использует сохранённый ключ и исходные данные, даже если корзина уже очищена.</p><button id="retryCheckout" class="button button-primary">Повторить оформление</button></div>
       <div class="two-column"><div id="cartItems" class="panel"></div><aside class="panel summary"><h3>Ваш заказ</h3><div class="summary-row"><span>Товары</span><strong id="cartSubtotal">0 ₽</strong></div><div class="summary-row"><span>Получение</span><strong>Самовывоз</strong></div><div class="summary-total"><span>Итого</span><strong id="cartTotal">0 ₽</strong></div><button id="checkoutButton" class="button button-primary full">Оформить заказ</button><p class="muted tiny">Остаток и окончательная цена подтверждаются сервером при оформлении.</p></aside></div>
     </section>
 
     <section id="ordersView" class="view hidden">
       <div class="section-heading"><div><p class="eyebrow">ПОКУПКИ</p><h1>Мои заказы</h1></div><button id="refreshOrders" class="button button-ghost">Обновить</button></div>
       <div id="ordersList" class="stack"></div>
+    </section>
+
+    <section id="notificationsView" class="view hidden">
+      <div class="section-heading"><h1>Уведомления</h1><button id="refreshNotifications" class="button button-ghost">Обновить</button></div>
+      <div id="notificationsList" class="stack"></div>
     </section>
 
     <section id="adminView" class="view hidden">
@@ -69,10 +78,10 @@
 
   <dialog id="loginDialog" class="dialog">
     <form method="dialog" id="loginForm">
-      <button class="dialog-close" value="cancel" aria-label="Закрыть">×</button>
+      <button type="button" class="dialog-close" data-close="loginDialog" aria-label="Закрыть">×</button>
       <p class="eyebrow">ДЕМО-ДОСТУП</p><h2>Вход</h2>
       <label>JWT-токен<textarea id="tokenInput" rows="4" placeholder="Вставьте выданный командой JWT"></textarea></label>
-      <label>Роль<select id="roleInput"><option value="user">Покупатель</option><option value="admin">Администратор</option></select></label>
+      <p class="muted tiny">Роль определяется JWT; права проверяются сервером.</p>
       <button id="saveLogin" class="button button-primary full" value="default">Сохранить</button>
       <p class="muted tiny">В учебной демоверсии токен вводится вручную. В production авторизация должна выполняться через согласованный механизм Gateway.</p>
     </form>
@@ -80,17 +89,31 @@
 
   <dialog id="checkoutDialog" class="dialog">
     <form method="dialog" id="checkoutForm">
-      <button class="dialog-close" value="cancel" aria-label="Закрыть">×</button>
+      <button type="button" class="dialog-close" data-close="checkoutDialog" aria-label="Закрыть">×</button>
       <p class="eyebrow">ПОСЛЕДНИЙ ШАГ</p><h2>Оформление заказа</h2>
-      <label>Имя получателя<input id="customerName" required placeholder="Как к вам обращаться"></label>
-      <label>Место самовывоза<input id="pickupPoint" required placeholder="Например, ул. Ленина, 10"></label>
+      <p>Способ получения: самовывоз.</p>
+      <label>Имитация оплаты<select id="paymentMode"><option value="success">Успешная</option><option value="fail">Неуспешная (тест)</option></select></label>
+      <label>Место самовывоза<input id="pickupPoint" required maxlength="200" pattern=".*\S.*" placeholder="Например, ул. Ленина, 10"></label>
+      <div id="checkoutMessage" class="notice hidden" role="status"></div>
       <p class="muted tiny">Резерв товара создаётся сервером на 15 минут. Не нажимайте «Оформить» повторно при ожидании ответа.</p>
       <button id="confirmCheckout" class="button button-primary full" value="default">Подтвердить заказ</button>
     </form>
   </dialog>
 
+  <dialog id="productDialog" class="dialog"><button type="button" class="dialog-close" data-close="productDialog" aria-label="Закрыть">×</button><div id="productDetail"></div><div id="productMessage" class="notice hidden" role="status"></div></dialog>
+  <dialog id="orderDialog" class="dialog detail-dialog"><button type="button" class="dialog-close" data-close="orderDialog" aria-label="Закрыть">×</button><button id="refreshOrderDetail" class="button button-ghost">Обновить</button><div id="orderDetail"></div></dialog>
+  <dialog id="stockDialog" class="dialog">
+    <form id="stockForm"><button type="button" class="dialog-close" data-close="stockDialog" aria-label="Закрыть">×</button><h2 id="stockTitle">Доступный остаток</h2>
+      <input type="hidden" id="stockSku"><input type="hidden" id="stockExpected">
+      <label>Доступно для новых заказов<input id="stockQuantity" type="number" min="0" max="2000000000" step="1" required></label>
+      <p class="muted tiny">Существующие резервы не меняются. Если остаток изменится параллельно, форма предложит обновлённые данные.</p>
+      <div id="stockMessage" class="notice hidden" role="status"></div>
+      <button id="saveStock" class="button button-primary" type="submit">Сохранить остаток</button>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <footer><span>Семёрочка</span><span>Учебный проект · Демоверсия</span></footer>
+  <script src="./config.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

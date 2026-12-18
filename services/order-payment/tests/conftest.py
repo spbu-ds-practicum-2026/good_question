@@ -1,4 +1,6 @@
 import os
+import sys
+from pathlib import Path
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -30,6 +32,14 @@ class System:
     order_sessions: sessionmaker
     payment_sessions: sessionmaker
     catalog: FakeCatalog
+
+
+@pytest.fixture
+def demo():
+    # No extra dependency for ordinary tests; presenter is a stdlib-only repository helper.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
+    from demo_support import get_presenter
+    return get_presenter()
 
 
 @pytest.fixture

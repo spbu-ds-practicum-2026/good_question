@@ -2,7 +2,7 @@ import argparse
 
 from catalog_service.clients.order_client import OrderStockClient
 from catalog_service.config import settings
-from catalog_service.database import Base, make_sessions
+from catalog_service.database import create_schema, make_sessions
 from catalog_service.models import Product
 
 DEMO_PRODUCTS = [
@@ -24,7 +24,7 @@ def main():
             client.set_initial_stock(sku, 25)
 
     sessions, engine = make_sessions(settings.catalog_database_url)
-    Base.metadata.create_all(engine)
+    create_schema(engine)
     with sessions.begin() as session:
         for sku, name, category, price in DEMO_PRODUCTS:
             if session.get(Product, sku) is None:
