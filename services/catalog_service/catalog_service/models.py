@@ -19,7 +19,7 @@ class Product(Base):
     sku: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     category: Mapped[str] = mapped_column(String(100), nullable=False)
-    # Integer RUB matches PaymentData.amount (int) in Maxim's Payment Mock.
+    # Catalog uses integer RUB; Order converts to minor units before payment.
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="RUB", server_default="RUB")
     # Inactive products are hidden until Order Service confirms initial stock setup.

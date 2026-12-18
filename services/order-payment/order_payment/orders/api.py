@@ -33,6 +33,10 @@ class StockInit(BaseModel):
     quantity: int = Field(ge=0, le=2_000_000_000, strict=True)
 
 
+class StockChange(StockInit):
+    expected_available: int = Field(ge=0, le=2_000_000_000, strict=True)
+
+
 class StatusChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["PENDING_PAYMENT", "PAID", "READY", "COMPLETED", "CANCELLED"]
@@ -171,6 +175,11 @@ def create_app(
         require_admin(user)
         return service.initialize_stock(sku, body.quantity)
 
+    @app.put("/stock/{sku}")
+    def set_stock(sku: SKU, body: StockChange, user: User):
+        require_admin(user)
+        return service.set_stock(sku, body.quantity, body.expected_available)
+
     @app.get("/stock/{sku}")
     def get_stock(sku: SKU, user: User):
         from order_payment.orders.models import Stock
@@ -204,6 +213,7 @@ def create_app(
     def history(order_id: UUID, user: User):
         return service.history(str(order_id), None if user.role == "admin" else user.user_id)
 
+    @app.patch("/admin/orders/{order_id}/status")
     @app.patch("/orders/{order_id}/status")
     def change_status(order_id: UUID, body: StatusChange, user: User):
         require_admin(user)

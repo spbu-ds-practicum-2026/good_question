@@ -10,13 +10,13 @@ x-postgres: &postgres
 
 x-order-image: &order-image
   image: ${COMPOSE_PROJECT_NAME:-good_question}-order-payment:demo
-  build: ./services/order-payment
+  pull_policy: never
 
 x-orders-env: &orders-env
-  ORDERS_DATABASE_URL: "postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=read-write"
-  ORDERS_READ_DATABASE_URL: "postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=prefer-standby"
-  ORDERS_VIA_PGBOUNCER: "true"
-  ORDERS_PGBOUNCER_HOSTS: orders-pgbouncer-1,orders-pgbouncer-2,orders-pgbouncer-3
+  ORDERS_DATABASE_URL: "${ORDERS_DATABASE_URL:-postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=read-write}"
+  ORDERS_READ_DATABASE_URL: "${ORDERS_READ_DATABASE_URL:-postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=prefer-standby}"
+  ORDERS_VIA_PGBOUNCER: "${ORDERS_VIA_PGBOUNCER:-true}"
+  ORDERS_PGBOUNCER_HOSTS: "${ORDERS_PGBOUNCER_HOSTS:-orders-pgbouncer-1,orders-pgbouncer-2,orders-pgbouncer-3}"
   CATALOG_URL: http://catalog:8001
   RABBITMQ_URL: amqp://demo:demo@rabbitmq:5672/%2F
 
@@ -26,10 +26,11 @@ x-payments-env: &payments-env
 
 x-catalog-image: &catalog-image
   image: ${COMPOSE_PROJECT_NAME:-good_question}-catalog:demo
-  build: ./services/catalog_service
+  pull_policy: never
   environment:
     CATALOG_DATABASE_URL: postgresql+psycopg://demo:demo@catalog-db:5432/catalog
     ORDER_SERVICE_URL: http://order-api:8002
+    AUTO_CREATE_SCHEMA: "false"
 
 x-http-health: &http-health
   interval: 2s
@@ -178,9 +179,11 @@ services:
     volumes: [orders-pg-3:/var/lib/postgresql/data]
 
   orders-bootstrap:
-    image: postgres:17-bookworm
-    entrypoint: ["/bin/sh", "/bootstrap.sh"]
-    volumes: [./deploy/patroni/bootstrap.sh:/bootstrap.sh:ro]
+    <<: *order-image
+    build: ./services/order-payment
+    command: ["python", "-m", "order_payment.bootstrap"]
+    environment:
+      ORDERS_BOOTSTRAP_URL: "postgresql://postgres:demo@/postgres?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=read-write"
     depends_on: [orders-patroni-1, orders-patroni-2, orders-patroni-3]
 
   orders-pgbouncer-1:
@@ -240,13 +243,20 @@ services:
     depends_on:
       payments-db: {condition: service_healthy}
 
+  catalog-schema:
+    <<: *catalog-image
+    build: ./services/catalog_service
+    command: ["python", "-c", "from catalog_service.database import create_schema, make_sessions; from catalog_service import models; sessions, engine = make_sessions(); create_schema(engine); engine.dispose()"]
+    depends_on:
+      catalog-db: {condition: service_healthy}
+
   catalog:
     <<: *catalog-image
     restart: unless-stopped
     deploy:
       replicas: 2
     depends_on:
-      catalog-db: {condition: service_healthy}
+      catalog-schema: {condition: service_completed_successfully}
     healthcheck:
       <<: *http-health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health/ready', timeout=2)"]

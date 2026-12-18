@@ -15,7 +15,7 @@ from gateway.tokens import ROLES, SUBJECT, signing_key
 
 SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 REQUEST_HEADERS = ("accept", "content-type", "idempotency-key")
-RESPONSE_HEADERS = ("content-type", "idempotency-replayed")
+RESPONSE_HEADERS = ("content-type", "idempotency-replayed", "x-service-instance")
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,9 @@ ROUTES = (
     Route(re.compile(f"/orders/{SEGMENT}(?:/history)?"), "order", frozenset({"GET"})),
     Route(re.compile(f"/orders/{SEGMENT}/status"), "order",
           frozenset({"PATCH"}), frozenset({"PATCH"})),
-    Route(re.compile(f"/stock/{SEGMENT}"), "order", frozenset({"GET"})),
+    Route(re.compile(f"/admin/orders/{SEGMENT}/status"), "order",
+          frozenset({"PATCH"}), frozenset({"PATCH"})),
+    Route(re.compile(f"/stock/{SEGMENT}"), "order", frozenset({"GET", "PUT"}), frozenset({"PUT"})),
     Route(re.compile(f"/stock/{SEGMENT}/initial"), "order",
           frozenset({"PUT"}), frozenset({"PUT"})),
     Route(re.compile(r"/notifications"), "order", frozenset({"GET"})),
@@ -191,6 +193,9 @@ def create_app(
         except httpx.RequestError:
             return error(503, "upstream_unavailable", f"Сервис {route.upstream} временно недоступен")
 
+        if upstream.status_code == 503 and upstream.headers.get("x-pool-unavailable") == "1":
+            return error(503, "upstream_unavailable", f"Сервис {route.upstream} временно недоступен")
+
         if upstream.is_error:
             try:
                 payload = upstream.json()
@@ -211,7 +216,9 @@ def create_app(
             name: upstream.headers[name] for name in RESPONSE_HEADERS if name in upstream.headers
         }
         if discover_upstreams:
-            response_headers["X-Backend-Instance"] = f"{endpoint.host}:{endpoint.port}"
+            backend = f"{endpoint.host}:{endpoint.port}"
+            response_headers["X-Backend-Instance"] = backend
+            response_headers.setdefault("x-service-instance", backend)
         return Response(upstream.content, status_code=upstream.status_code, headers=response_headers)
 
     return app

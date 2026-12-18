@@ -55,17 +55,20 @@ class OrderService:
                 if item:
                     session.delete(item)
                 return
+            updated = (item.quantity + quantity) if item is not None and add else quantity
+            if updated > 10000:
+                raise DomainError(422, "quantity_limit", "Максимум 10000 единиц одного SKU")
+            stock = session.scalar(select(m.Stock).where(m.Stock.sku == sku).with_for_update())
+            if stock is None or stock.available < updated:
+                raise DomainError(409, "insufficient_stock", f"Недостаточно товара {sku}")
             if item is None:
                 count = session.scalar(
                     select(func.count()).select_from(m.CartItem).where(m.CartItem.user_id == user)
                 )
                 if count >= 50:
                     raise DomainError(409, "cart_limit", "В корзине допускается не более 50 SKU")
-                session.add(m.CartItem(user_id=user, sku=sku, quantity=quantity))
+                session.add(m.CartItem(user_id=user, sku=sku, quantity=updated))
             else:
-                updated = item.quantity + quantity if add else quantity
-                if updated > 10000:
-                    raise DomainError(422, "quantity_limit", "Максимум 10000 единиц одного SKU")
                 item.quantity = updated
                 item.token = str(uuid4())
 
@@ -94,6 +97,20 @@ class OrderService:
                 raise DomainError(409, "stock_already_initialized", "Начальный остаток уже задан")
             return {"sku": sku, "available": stock.available, "initial_quantity": quantity}
 
+    def set_stock(self, sku: str, quantity: int, expected_available: int) -> dict:
+        with self.sessions.begin() as session:
+            stock = session.scalar(select(m.Stock).where(m.Stock.sku == sku).with_for_update())
+            if stock is None:
+                raise DomainError(404, "stock_not_found", "Остаток не найден")
+            if stock.available != expected_available:
+                raise DomainError(409, "stock_changed", "Остаток изменился; обновите данные")
+            reserved = session.scalar(select(func.coalesce(func.sum(m.Reservation.quantity), 0))
+                .where(m.Reservation.sku == sku, m.Reservation.status == "ACTIVE"))
+            if quantity + reserved > 2_000_000_000:
+                raise DomainError(422, "stock_limit", "Остаток с резервами превышает лимит")
+            stock.available = quantity
+            return {"sku": sku, "available": quantity, "initial_quantity": stock.initial_quantity}
+
     @staticmethod
     def _replay(session, user: str, key: str, fingerprint: str) -> dict | None:
         record = session.get(m.IdempotencyKey, (user, key))
@@ -111,6 +128,12 @@ class OrderService:
                 return previous, True
             snapshot = self._cart(session, user)
         if not snapshot:
+            # The first request may have committed between replay lookup and cart lookup.
+            with self.sessions.begin() as session:
+                advisory_lock(session, "checkout", f"{user}:{key}")
+                previous = self._replay(session, user, key, fingerprint)
+                if previous is not None:
+                    return previous, True
             raise DomainError(409, "empty_cart", "Корзина пуста")
         # No locks/connections are held during the network calls.
         prices = {line.sku: self.catalog.price(line.sku).amount for line in snapshot}
@@ -155,6 +178,10 @@ class OrderService:
                         order_id=order.id, sku=line.sku, quantity=line.quantity, status="ACTIVE"
                     )
                 )
+                session.execute(delete(m.CartItem).where(
+                    m.CartItem.user_id == user, m.CartItem.sku == line.sku,
+                    m.CartItem.token == line.token,
+                ))
             self._record(session, order, "checkout")
             enqueue(
                 session, m.Outbox, Event(event_type="payment.requested", data=self._data(order))
@@ -340,14 +367,7 @@ class OrderService:
             return
         if order.status != "PENDING_PAYMENT":
             return
-        advisory_lock(session, "cart", order.user_id)
         for reservation in self._reservations(session, order):
             reservation.status = "CONSUMED"
-        for item in session.scalars(select(m.OrderItem).where(m.OrderItem.order_id == order.id)):
-            # Tokens keep edits/re-added lines made after checkout out of this deletion.
-            session.execute(delete(m.CartItem).where(
-                m.CartItem.user_id == order.user_id, m.CartItem.sku == item.sku,
-                m.CartItem.token == item.cart_token,
-            ))
         order.status = "PAID"
         self._record(session, order, "payment_completed")

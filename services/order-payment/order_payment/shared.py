@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy import DateTime, Integer, String, create_engine, func, select, text
+from sqlalchemy import DateTime, Integer, String, create_engine, event, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
@@ -113,15 +113,18 @@ def make_sessions(
         else:
             options["connect_args"] = {"connect_timeout": 2, "prepare_threshold": None}
         engine = create_engine(url, **options)
-        return sessionmaker(engine, expire_on_commit=False)
-    engine = create_engine(
-        url,
-        pool_pre_ping=True,
-        connect_args={
-            "connect_timeout": 5,
-            "options": "-c statement_timeout=15000 -c lock_timeout=10000",
-        },
-    )
+    else:
+        engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": 5},
+        )
+    # Transaction pooling cannot safely carry session options in startup packets.
+    @event.listens_for(engine, "begin")
+    def transaction_timeouts(connection):
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '15s'")
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
+
     return sessionmaker(engine, expire_on_commit=False)
 
 
