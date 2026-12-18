@@ -32,9 +32,10 @@ class CartLine:
 
 
 class OrderService:
-    def __init__(self, sessions, catalog):
+    def __init__(self, sessions, catalog, read_sessions=None):
         self.sessions = sessions
         self.catalog = catalog
+        self.read_sessions = read_sessions if read_sessions is not None else sessions
 
     @staticmethod
     def _cart(session, user: str) -> list[CartLine]:
@@ -216,11 +217,11 @@ class OrderService:
         return order
 
     def get_order(self, order_id: str, user: str | None) -> dict:
-        with self.sessions() as session:
+        with self.read_sessions() as session:
             return self._serialize(session, self._get_order(session, order_id, user))
 
     def list_orders(self, user: str | None, limit: int, offset: int) -> list[dict]:
-        with self.sessions() as session:
+        with self.read_sessions() as session:
             query = select(m.Order).order_by(m.Order.created_at.desc(), m.Order.id)
             if user is not None:
                 query = query.where(m.Order.user_id == user)
@@ -229,7 +230,7 @@ class OrderService:
             )]
 
     def history(self, order_id: str, user: str | None) -> list[dict]:
-        with self.sessions() as session:
+        with self.read_sessions() as session:
             self._get_order(session, order_id, user)
             query = select(m.History).where(m.History.order_id == order_id).order_by(
                 m.History.created_at, m.History.id
@@ -244,7 +245,7 @@ class OrderService:
             ]
 
     def notifications(self, user: str, limit: int, offset: int) -> list[dict]:
-        with self.sessions() as session:
+        with self.read_sessions() as session:
             rows = session.scalars(select(m.Notification).where(m.Notification.user_id == user)
                 .order_by(m.Notification.created_at.desc(), m.Notification.id)
                 .limit(limit).offset(offset))

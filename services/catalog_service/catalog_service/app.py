@@ -12,7 +12,7 @@ from catalog_service.clients.order_client import (
     OrderStockClient,
 )
 from catalog_service.config import Settings
-from catalog_service.database import Base, make_sessions
+from catalog_service.database import create_schema, make_sessions
 from catalog_service.errors import DomainError, install_errors
 from catalog_service.models import Product
 from catalog_service.schemas import (
@@ -40,7 +40,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if settings.auto_create_schema:
-            Base.metadata.create_all(engine)
+            create_schema(engine)
         yield
         if owns_engine and engine is not None:
             engine.dispose()

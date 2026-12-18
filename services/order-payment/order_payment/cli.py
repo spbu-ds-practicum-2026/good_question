@@ -87,7 +87,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = Settings()
     sessions = make_sessions(
-        settings.orders_database_url if args.service == "orders" else settings.payments_database_url
+        settings.orders_database_url if args.service == "orders" else settings.payments_database_url,
+        via_pgbouncer=args.service == "orders" and settings.orders_via_pgbouncer,
+        pgbouncer_hosts=settings.orders_pgbouncer_hosts if args.service == "orders" else None,
     )
     try:
         if args.command == "migrate":

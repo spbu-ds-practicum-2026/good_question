@@ -19,7 +19,9 @@ expect_http() {
 }
 
 orders_sql() {
-    dc exec -T orders-db psql -X -qAt -v ON_ERROR_STOP=1 -v "order_id=$order_id" -U demo -d orders
+    dc exec -T -e PGPASSWORD=demo -e PGTARGETSESSIONATTRS=read-write -e PGCONNECT_TIMEOUT=2 \
+        payments-db psql -X -qAt -v ON_ERROR_STOP=1 -v "order_id=$order_id" \
+        -h orders-patroni-1,orders-patroni-2,orders-patroni-3 -U demo -d orders
 }
 
 poll() {
@@ -43,6 +45,10 @@ SQL
 paid_order() {
     curl -fsS --max-time 8 -H "$user_header" "$base/orders/$order_id" |
         jq -e '.status == "PAID"' >/dev/null
+}
+
+catalog_available() {
+    curl -fsS --max-time 8 -H "$user_header" "$base/products?limit=1" >/dev/null
 }
 
 payment_effect() {
@@ -84,7 +90,9 @@ from order_payment.orders.service import OrderService
 from order_payment.shared import Settings, make_sessions
 
 settings = Settings()
-orders = OrderService(make_sessions(settings.orders_database_url), None)
+sessions = make_sessions(settings.orders_database_url, via_pgbouncer=settings.orders_via_pgbouncer,
+                         pgbouncer_hosts=settings.orders_pgbouncer_hosts)
+orders = OrderService(sessions, None)
 duplicate_seen = False
 
 def handle(event):
@@ -143,6 +151,7 @@ case "$1" in
         expect_http 200 /orders -H "$user_header"
         dc start --wait --wait-timeout 60 catalog
         recovery=
+        poll catalog_available
         expect_http 200 /products -H "$user_header"
         ;;
     broker-outage)
