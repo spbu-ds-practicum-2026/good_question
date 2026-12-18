@@ -112,4 +112,3 @@ def test_repeated_product_creation_preserves_initial_stock_contract():
     assert client.post('/products', headers=admin_headers(),
                        json={**payload, 'name':'Другой'}).status_code == 409
     assert client.get('/products').json()['total'] == 1
-

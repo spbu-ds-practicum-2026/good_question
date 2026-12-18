@@ -52,19 +52,25 @@ class Price:
 class CatalogClient:
     def __init__(self, base_url: str, timeout: float = 2.0, transport=None):
         self.client = httpx.Client(
-            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport
+            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport,
+            trust_env=False, limits=httpx.Limits(max_keepalive_connections=0),
         )
 
     def close(self) -> None:
         self.client.close()
 
     def price(self, sku: str) -> Price:
-        try:
-            response = self.client.get(f"/internal/products/{quote(sku, safe='')}/price")
-        except httpx.TimeoutException as exc:
-            raise DomainError(504, "catalog_timeout", "Catalog Service не ответил вовремя") from exc
-        except httpx.RequestError as exc:
-            raise DomainError(503, "catalog_unavailable", "Catalog Service недоступен") from exc
+        for attempt in range(2):
+            try:
+                response = self.client.get(f"/internal/products/{quote(sku, safe='')}/price")
+                if response.status_code < 500 or attempt == 1:
+                    break
+            except httpx.TimeoutException as exc:
+                if attempt == 1:
+                    raise DomainError(504, "catalog_timeout", "Catalog Service не ответил вовремя") from exc
+            except httpx.RequestError as exc:
+                if attempt == 1:
+                    raise DomainError(503, "catalog_unavailable", "Catalog Service недоступен") from exc
         if response.status_code == 404:
             raise DomainError(409, "product_not_found", f"Товар {sku} не найден в каталоге")
         if response.status_code != 200:
@@ -96,15 +102,30 @@ Limit = Annotated[int, Query(ge=1, le=100)]
 Offset = Annotated[int, Query(ge=0)]
 
 
-def create_app(settings: Settings | None = None, *, sessions=None, catalog=None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, sessions=None, read_sessions=None, catalog=None,
+) -> FastAPI:
     settings = settings or Settings()
     owns_sessions = sessions is None
     owns_catalog = catalog is None
-    sessions = sessions if sessions is not None else make_sessions(settings.orders_database_url)
+    owns_read_sessions = (
+        read_sessions is None and owns_sessions and bool(settings.orders_read_database_url)
+    )
+    sessions = sessions if sessions is not None else make_sessions(
+        settings.orders_database_url, via_pgbouncer=settings.orders_via_pgbouncer,
+        pgbouncer_hosts=settings.orders_pgbouncer_hosts,
+    )
+    if owns_read_sessions:
+        read_sessions = make_sessions(
+            settings.orders_read_database_url, via_pgbouncer=settings.orders_via_pgbouncer,
+            pgbouncer_hosts=settings.orders_pgbouncer_hosts,
+        )
+    if read_sessions is None:
+        read_sessions = sessions
     catalog = catalog if catalog is not None else CatalogClient(
         settings.catalog_url, settings.catalog_timeout
     )
-    service = OrderService(sessions, catalog)
+    service = OrderService(sessions, catalog, read_sessions)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -113,6 +134,8 @@ def create_app(settings: Settings | None = None, *, sessions=None, catalog=None)
             catalog.close()
         if owns_sessions:
             sessions.kw["bind"].dispose()
+        if owns_read_sessions:
+            read_sessions.kw["bind"].dispose()
 
     app = FastAPI(title="Order Service", version="0.1.0", lifespan=lifespan)
     app.state.service = service
@@ -124,7 +147,7 @@ def create_app(settings: Settings | None = None, *, sessions=None, catalog=None)
 
     @app.get("/health/ready")
     def ready():
-        with sessions() as session:
+        with read_sessions() as session:
             session.execute(text("SELECT 1 FROM schema_migrations LIMIT 1"))
         return {"status": "ok"}
 

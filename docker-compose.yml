@@ -13,8 +13,11 @@ x-order-image: &order-image
   pull_policy: never
 
 x-orders-env: &orders-env
-  ORDERS_DATABASE_URL: ${ORDERS_DATABASE_URL:-postgresql+psycopg://demo:demo@orders-pgbouncer:5432/orders}
-  CATALOG_URL: http://service-lb:8001
+  ORDERS_DATABASE_URL: "${ORDERS_DATABASE_URL:-postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=read-write}"
+  ORDERS_READ_DATABASE_URL: "${ORDERS_READ_DATABASE_URL:-postgresql+psycopg://demo:demo@/orders?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=prefer-standby}"
+  ORDERS_VIA_PGBOUNCER: "${ORDERS_VIA_PGBOUNCER:-true}"
+  ORDERS_PGBOUNCER_HOSTS: "${ORDERS_PGBOUNCER_HOSTS:-orders-pgbouncer-1,orders-pgbouncer-2,orders-pgbouncer-3}"
+  CATALOG_URL: http://catalog:8001
   RABBITMQ_URL: amqp://demo:demo@rabbitmq:5672/%2F
 
 x-payments-env: &payments-env
@@ -26,7 +29,7 @@ x-catalog-image: &catalog-image
   pull_policy: never
   environment:
     CATALOG_DATABASE_URL: postgresql+psycopg://demo:demo@catalog-db:5432/catalog
-    ORDER_SERVICE_URL: http://service-lb:8002
+    ORDER_SERVICE_URL: http://order-api:8002
     AUTO_CREATE_SCHEMA: "false"
 
 x-http-health: &http-health
@@ -51,6 +54,60 @@ x-payment-worker: &payment-worker
     payments-migrate: {condition: service_completed_successfully}
     broker-init: {condition: service_completed_successfully}
 
+x-etcd: &etcd
+  image: ${ETCD_IMAGE:-rancher/mirrored-coreos-etcd:v3.5.17}
+  restart: unless-stopped
+  command: ["/usr/local/bin/etcd"]
+  healthcheck:
+    test: ["CMD", "etcdctl", "endpoint", "health"]
+    interval: 3s
+    timeout: 3s
+    retries: 25
+
+x-etcd-env: &etcd-env
+  ETCD_DATA_DIR: /etcd-data
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_INITIAL_CLUSTER: orders-etcd-1=http://orders-etcd-1:2380,orders-etcd-2=http://orders-etcd-2:2380,orders-etcd-3=http://orders-etcd-3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_INITIAL_CLUSTER_TOKEN: orders-etcd-cluster
+
+x-patroni: &patroni
+  image: ${COMPOSE_PROJECT_NAME:-good_question}-patroni:demo
+  build: ./deploy/patroni
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "/opt/patroni/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8008/health', timeout=2)"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+    start_period: 10s
+  depends_on:
+    orders-etcd-1: {condition: service_started}
+    orders-etcd-2: {condition: service_started}
+    orders-etcd-3: {condition: service_started}
+
+x-patroni-env: &patroni-env
+  PGDATA: /var/lib/postgresql/data/pgdata
+
+x-pgbouncer: &pgbouncer
+  image: edoburu/pgbouncer:v1.24.1-p1
+  restart: unless-stopped
+  user: postgres
+  entrypoint: ["/bin/sh", "/etc/pgbouncer/entrypoint.sh"]
+  volumes:
+    - ./deploy/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    - ./deploy/pgbouncer/entrypoint.sh:/etc/pgbouncer/entrypoint.sh:ro
+    - ./deploy/pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+  depends_on:
+    orders-bootstrap: {condition: service_completed_successfully}
+  healthcheck:
+    test: ["CMD-SHELL", "PGPASSWORD=demo PGCONNECT_TIMEOUT=3 psql -XAtqc 'SELECT 1' -h 127.0.0.1 -U demo -d orders"]
+    interval: 3s
+    timeout: 8s
+    retries: 30
+    start_period: 5s
+
 services:
   catalog-db:
     <<: *postgres
@@ -64,46 +121,85 @@ services:
     environment: {POSTGRES_USER: demo, POSTGRES_PASSWORD: demo, POSTGRES_DB: orders}
     volumes: [orders-data:/var/lib/postgresql/data]
 
-  orders-etcd:
-    image: quay.io/coreos/etcd:v3.5.17
-    command: ["/usr/local/bin/etcd", "--name=orders-etcd", "--data-dir=/etcd-data", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://orders-etcd:2379", "--enable-v2=true"]
-    volumes: [orders-etcd-data:/etcd-data]
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
+  orders-etcd-1:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: orders-etcd-1
+      ETCD_ADVERTISE_CLIENT_URLS: http://orders-etcd-1:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://orders-etcd-1:2380
+    volumes: [orders-etcd-1-data:/etcd-data]
+
+  orders-etcd-2:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: orders-etcd-2
+      ETCD_ADVERTISE_CLIENT_URLS: http://orders-etcd-2:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://orders-etcd-2:2380
+    volumes: [orders-etcd-2-data:/etcd-data]
+
+  orders-etcd-3:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: orders-etcd-3
+      ETCD_ADVERTISE_CLIENT_URLS: http://orders-etcd-3:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://orders-etcd-3:2380
+    volumes: [orders-etcd-3-data:/etcd-data]
 
   orders-patroni-1:
-    image: ghcr.io/zalando/spilo-17:4.0-p3
+    <<: *patroni
     hostname: orders-patroni-1
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-1:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-1:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: orders-patroni-1
+      PATRONI_RESTAPI_CONNECT_ADDRESS: orders-patroni-1:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: orders-patroni-1:5432
+    volumes: [orders-pg-1:/var/lib/postgresql/data]
 
   orders-patroni-2:
-    image: ghcr.io/zalando/spilo-17:4.0-p3
+    <<: *patroni
     hostname: orders-patroni-2
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-2:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-2:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: orders-patroni-2
+      PATRONI_RESTAPI_CONNECT_ADDRESS: orders-patroni-2:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: orders-patroni-2:5432
+    volumes: [orders-pg-2:/var/lib/postgresql/data]
 
   orders-patroni-3:
-    image: ghcr.io/zalando/spilo-17:4.0-p3
+    <<: *patroni
     hostname: orders-patroni-3
-    environment: {SCOPE: orders, ETCD_HOSTS: "orders-etcd:2379", RESTAPI_CONNECT_ADDRESS: "orders-patroni-3:8008", PGUSER_SUPERUSER: postgres, PGPASSWORD_SUPERUSER: demo, PGUSER_STANDBY: replicator, PGPASSWORD_STANDBY: demo, PGROOT: /home/postgres/pgroot, PGDATA: /home/postgres/pgroot/data, SPILO_CONFIGURATION: '{"bootstrap":{"dcs":{"synchronous_mode":true,"synchronous_mode_strict":true,"synchronous_node_count":1}}}'}
-    volumes: [orders-ha-3:/home/postgres/pgroot]
-    depends_on: {orders-etcd: {condition: service_healthy}}
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: orders-patroni-3
+      PATRONI_RESTAPI_CONNECT_ADDRESS: orders-patroni-3:8008
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: orders-patroni-3:5432
+    volumes: [orders-pg-3:/var/lib/postgresql/data]
 
-  orders-haproxy:
-    image: haproxy:3.0-alpine
-    volumes: [./deploy/patroni/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro]
+  orders-bootstrap:
+    <<: *order-image
+    build: ./services/order-payment
+    command: ["python", "-m", "order_payment.bootstrap"]
+    environment:
+      ORDERS_BOOTSTRAP_URL: "postgresql://postgres:demo@/postgres?host=orders-patroni-1,orders-patroni-2,orders-patroni-3&port=5432,5432,5432&target_session_attrs=read-write"
     depends_on: [orders-patroni-1, orders-patroni-2, orders-patroni-3]
 
-  orders-pgbouncer:
-    image: edoburu/pgbouncer:v1.24.1-p1
-    environment: {DATABASE_URL: postgres://demo:demo@orders-haproxy:5432/orders, AUTH_TYPE: plain, POOL_MODE: transaction, MAX_CLIENT_CONN: 500}
-    depends_on: [orders-haproxy]
+  orders-pgbouncer-1:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_HOST: orders-patroni-1
+
+  orders-pgbouncer-2:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_HOST: orders-patroni-2
+
+  orders-pgbouncer-3:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_HOST: orders-patroni-3
 
   payments-db:
     <<: *postgres
@@ -131,22 +227,14 @@ services:
     depends_on:
       rabbitmq: {condition: service_healthy}
 
-  orders-bootstrap:
-    <<: *order-image
-    command: ["python", "-m", "order_payment.bootstrap"]
-    environment:
-      ORDERS_BOOTSTRAP_URL: postgresql://postgres:demo@orders-haproxy:5432/postgres?target_session_attrs=read-write
-    depends_on:
-      orders-haproxy: {condition: service_started}
-
   orders-migrate:
     <<: *order-image
-    build: ./services/order-payment
     command: ["python", "-m", "order_payment.cli", "migrate", "orders"]
     environment: *orders-env
     depends_on:
-      orders-pgbouncer: {condition: service_started}
-      orders-bootstrap: {condition: service_completed_successfully}
+      orders-pgbouncer-1: {condition: service_healthy}
+      orders-pgbouncer-2: {condition: service_healthy}
+      orders-pgbouncer-3: {condition: service_healthy}
 
   payments-migrate:
     <<: *order-image
@@ -158,40 +246,26 @@ services:
   catalog-schema:
     <<: *catalog-image
     build: ./services/catalog_service
-    command: ["python", "-c", "from catalog_service.database import Base, make_sessions; from catalog_service import models; sessions, engine = make_sessions(); Base.metadata.create_all(engine); engine.dispose()"]
+    command: ["python", "-c", "from catalog_service.database import create_schema, make_sessions; from catalog_service import models; sessions, engine = make_sessions(); create_schema(engine); engine.dispose()"]
     depends_on:
       catalog-db: {condition: service_healthy}
 
-  catalog: &catalog-api
+  catalog:
     <<: *catalog-image
     restart: unless-stopped
+    deploy:
+      replicas: 2
     depends_on:
       catalog-schema: {condition: service_completed_successfully}
     healthcheck:
       <<: *http-health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health/ready', timeout=2)"]
 
-  catalog-2:
-    <<: *catalog-api
-
-  service-lb:
-    image: haproxy:3.0-alpine
-    restart: unless-stopped
-    depends_on:
-      catalog: {condition: service_healthy}
-      catalog-2: {condition: service_healthy}
-      order-api: {condition: service_healthy}
-      order-api-2: {condition: service_healthy}
-    volumes:
-      - ./deploy/services/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-      - ./deploy/services/unavailable.http:/usr/local/etc/haproxy/unavailable.http:ro
-    healthcheck:
-      <<: *http-health
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8001/health/ready && wget -q -O /dev/null http://127.0.0.1:8002/health/ready"]
-
-  order-api: &order-api
+  order-api:
     <<: *order-image
     restart: unless-stopped
+    deploy:
+      replicas: 2
     command: ["uvicorn", "order_payment.orders.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8002"]
     environment: *orders-env
     depends_on:
@@ -199,9 +273,6 @@ services:
     healthcheck:
       <<: *http-health
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8002/health/ready', timeout=2)"]
-
-  order-api-2:
-    <<: *order-api
 
   payment-mock:
     <<: *order-image
@@ -244,16 +315,14 @@ services:
     depends_on:
       catalog: {condition: service_healthy}
       order-api: {condition: service_healthy}
-      order-api-2: {condition: service_healthy}
-      catalog-2: {condition: service_healthy}
-      service-lb: {condition: service_healthy}
 
   gateway:
     build: ./services/gateway
     restart: unless-stopped
     environment:
-      CATALOG_URL: http://service-lb:8001
-      ORDER_URL: http://service-lb:8002
+      CATALOG_URL: http://catalog:8001
+      ORDER_URL: http://order-api:8002
+      GATEWAY_DISCOVER_UPSTREAMS: "true"
       GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-6}
       JWT_SECRET: ${JWT_SECRET:-semerochka-local-demo-signing-key-change-me}
     ports:
@@ -282,9 +351,11 @@ networks:
 volumes:
   catalog-data:
   orders-data:
-  orders-etcd-data:
-  orders-ha-1:
-  orders-ha-2:
-  orders-ha-3:
+  orders-etcd-1-data:
+  orders-etcd-2-data:
+  orders-etcd-3-data:
+  orders-pg-1:
+  orders-pg-2:
+  orders-pg-3:
   payments-data:
   rabbitmq-data:

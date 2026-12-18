@@ -2,8 +2,11 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import Lock
+from time import monotonic, sleep
 from typing import Annotated
 
+import psycopg
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -11,8 +14,10 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import DateTime, Integer, String, create_engine, event, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +26,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     orders_database_url: str = "postgresql+psycopg://demo:demo@localhost:5432/orders"
+    orders_read_database_url: str | None = None
+    orders_via_pgbouncer: bool = False
+    orders_pgbouncer_hosts: str | None = None
     payments_database_url: str = "postgresql+psycopg://demo:demo@localhost:5433/payments"
     rabbitmq_url: str = "amqp://demo:demo@localhost:5672/%2F"
     catalog_url: str = "http://localhost:8001"
@@ -33,12 +41,84 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def make_sessions(url: str) -> sessionmaker[Session]:
-    engine = create_engine(
-        url,
-        pool_pre_ping=True,
-        connect_args={"connect_timeout": 5},
-    )
+def pooled_node_connector(url: str, pgbouncer_hosts: str):
+    database_url = make_url(url)
+    direct_args = database_url.translate_connect_args(username="user", database="dbname")
+    direct_args.update(database_url.query)
+    hosts = direct_args["host"].split(",")
+    pool_hosts = pgbouncer_hosts.split(",")
+    if len(hosts) != len(pool_hosts):
+        raise ValueError("Every PostgreSQL host must have a corresponding PgBouncer host")
+    pools = dict(zip(hosts, pool_hosts))
+    pool_args = {
+        name: value for name, value in direct_args.items()
+        if name not in {"host", "port", "target_session_attrs", "load_balance_hosts"}
+    }
+    pool_args.update(port=5432, connect_timeout=2, prepare_threshold=None)
+    lock = Lock()
+    selection = None
+
+    def select_node():
+        nonlocal selection
+        with lock:
+            if selection is not None and selection[2] > monotonic():
+                return selection
+        # libpq applies target_session_attrs directly to the PostgreSQL nodes.
+        # This avoids stale ParameterStatus data cached by PgBouncer after promotion.
+        with psycopg.connect(**direct_args, connect_timeout=2, autocommit=True) as direct:
+            standby = direct.execute("SELECT pg_is_in_recovery()").fetchone()[0]
+            chosen = (pools[direct.info.host], standby, monotonic() + 1)
+        with lock:
+            selection = chosen
+        return chosen
+
+    def connect():
+        nonlocal selection
+        for attempt in range(3):
+            chosen = select_node()
+            connection = None
+            try:
+                connection = psycopg.connect(**pool_args, host=chosen[0], autocommit=True)
+                actual_standby, read_only = connection.execute(
+                    "SELECT pg_is_in_recovery(), current_setting('transaction_read_only') = 'on'"
+                ).fetchone()
+                if actual_standby != chosen[1] or (
+                    direct_args.get("target_session_attrs") == "read-write" and read_only
+                ):
+                    raise psycopg.OperationalError("PostgreSQL role changed during connection")
+                connection.autocommit = False
+                return connection
+            except psycopg.Error:
+                if connection is not None:
+                    connection.close()
+                with lock:
+                    if selection is chosen:
+                        selection = None
+                if attempt == 2:
+                    raise
+                sleep(1)
+
+    return connect
+
+
+def make_sessions(
+    url: str, *, via_pgbouncer: bool = False, pgbouncer_hosts: str | None = None,
+) -> sessionmaker[Session]:
+    if via_pgbouncer:
+        # PgBouncer owns the connection pool. The demo role has server-side timeouts.
+        # Disable driver-side prepared statements for transaction pooling.
+        options = {"poolclass": NullPool}
+        if pgbouncer_hosts:
+            options["creator"] = pooled_node_connector(url, pgbouncer_hosts)
+        else:
+            options["connect_args"] = {"connect_timeout": 2, "prepare_threshold": None}
+        engine = create_engine(url, **options)
+    else:
+        engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": 5},
+        )
     # Transaction pooling cannot safely carry session options in startup packets.
     @event.listens_for(engine, "begin")
     def transaction_timeouts(connection):
