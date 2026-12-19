@@ -2,9 +2,11 @@
 """Integration checks against a running Compose demo (use an isolated project)."""
 import argparse
 import json
+import os
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -18,6 +20,42 @@ def command(*args, check=True):
 
 def compose(*args, check=True):
     return command("docker", "compose", *args, check=check)
+
+
+def gateway_address(project_name=None):
+    if project_name:
+        os.environ["COMPOSE_PROJECT_NAME"] = project_name
+
+    port = compose("port", "gateway", "8000", check=False)
+    if port.returncode == 0 and port.stdout.strip():
+        return port.stdout.strip()
+
+    if not project_name:
+        projects = compose("ls", "--format", "json", check=False)
+        candidates = []
+        if projects.returncode == 0:
+            compose_file = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+            for project in json.loads(projects.stdout):
+                files = [Path(name.strip()).resolve() for name in project["ConfigFiles"].split(",")]
+                if compose_file not in files:
+                    continue
+                name = project["Name"]
+                address = command("docker", "compose", "-p", name, "port", "gateway", "8000",
+                                  check=False)
+                if address.returncode == 0 and address.stdout.strip():
+                    candidates.append((name, address.stdout.strip()))
+
+        if len(candidates) == 1:
+            name, address = candidates[0]
+            os.environ["COMPOSE_PROJECT_NAME"] = name
+            print(f"Используем запущенный Compose-проект {name}, Gateway: {address}", flush=True)
+            return address
+        if candidates:
+            names = ", ".join(name for name, _ in candidates)
+            raise SystemExit(f"Найдено несколько запущенных проектов: {names}. Укажите --project-name.")
+
+    details = port.stderr.strip() or "Порт Gateway не опубликован."
+    raise SystemExit(f"Gateway недоступен: {details}\nПроверьте docker compose ps и имя проекта.")
 
 
 def sql(host, query, *, database="orders", user="demo", target="any", check=True):
@@ -43,8 +81,8 @@ def wait_for(description, predicate, timeout=120):
 
 
 class API:
-    def __init__(self):
-        self.base = "http://" + compose("port", "gateway", "8000").stdout.strip()
+    def __init__(self, project_name=None):
+        self.base = "http://" + gateway_address(project_name)
         self.admin = self.token("admin", "resiliency-admin")
         self.user = self.token("user", f"resiliency-{uuid4().hex}")
 
@@ -76,7 +114,7 @@ class API:
 
     def product(self, stock):
         sku = f"HA-{uuid4().hex}"
-        self.expect(201, "POST", "/products", token=self.admin, body={
+        self.expect(201, "POST", "/admin/products", token=self.admin, body={
             "sku": sku, "name": "Товар проверки HA", "category": "HA", "price": 10,
             "initial_stock": stock,
         })
@@ -139,6 +177,42 @@ def paid(api, order_id):
     return status == 200 and body["status"] == "PAID"
 
 
+def payment_restart(api):
+    sku = api.product(2)
+    api.cart_add(sku)
+    try:
+        compose("stop", "payments-consumer")
+        status, order, _ = api.checkout(uuid4().hex)
+        assert status == 201 and order["status"] == "PENDING_PAYMENT", order
+        order_id = order["id"]
+        payment_request = (
+            "SELECT count(*) FROM outbox WHERE event_type = 'payment.requested' "
+            f"AND body->'data'->>'orderId' = '{order_id}' AND published_at IS NOT NULL"
+        )
+        wait_for("payment command published", lambda: sql(
+            POSTGRES_HOSTS, payment_request, target="read-write"
+        ).stdout.strip() == "1")
+        payment_query = f"SELECT count(*) FROM payments WHERE order_id = '{order_id}'"
+        assert sql("payments-db", payment_query, database="payments").stdout.strip() == "0"
+        pending, _ = api.expect(200, "GET", f"/orders/{order_id}")
+        assert pending["status"] == "PENDING_PAYMENT", pending
+        print(f"Payment consumer stopped: {order_id} PENDING_PAYMENT, one published command, no payment", flush=True)
+
+        compose("start", "payments-consumer")
+        wait_for("payment after consumer restart", lambda: paid(api, order_id))
+        payment_status = sql("payments-db", f"SELECT status FROM payments WHERE order_id = '{order_id}'",
+                             database="payments").stdout.strip()
+        assert payment_status == "COMPLETED", payment_status
+        reserve = sql(POSTGRES_HOSTS, f"SELECT status FROM reservations WHERE order_id = '{order_id}'",
+                      target="read-write").stdout.strip()
+        assert reserve == "CONSUMED", reserve
+        stock, _ = api.expect(200, "GET", f"/stock/{sku}")
+        assert stock["available"] == 1, stock
+        print(f"OK: {order_id} PAID, payment {payment_status}, reserve {reserve}, available 1", flush=True)
+    finally:
+        compose("start", "payments-consumer")
+
+
 def failover(api):
     old_primary = wait_for("initial primary", primary)
     wait_for("synchronous replica", synchronous_ready)
@@ -165,8 +239,10 @@ def failover(api):
         assert any(item["status"] == "PAID" for item in history), history
         notifications, _ = api.expect(200, "GET", "/notifications")
         assert any(item["order_id"] == order_id for item in notifications), notifications
+        print(f"Primary stopped: catalog and confirmed order {order_id} are available, order PAID", flush=True)
         status, interrupted, _ = api.checkout(interrupted_key)
         assert status in {201, 503, 504}, (status, interrupted)
+        print(f"Checkout during promotion: HTTP {status}", flush=True)
         new_primary = wait_for("new primary", lambda: (node if (node := primary()) != old_primary else None))
         wait_for("new synchronous replica", synchronous_ready)
         wait_for("write connection reaches promoted primary", primary_write)
@@ -241,7 +317,7 @@ def scale(api, requests):
     assert sorted(status for status, _, _ in outcomes) == [201, 201] + [409] * 6, outcomes
     stock, _ = api.expect(200, "GET", f"/stock/{sku}")
     assert stock["available"] == 0, stock
-    print("OK: concurrent checkout across replicas did not oversell", flush=True)
+    print("OK: 2 × HTTP 201, 6 × HTTP 409, available 0", flush=True)
 
     sku = api.product(2)
     api.cart_add(sku)
@@ -256,19 +332,22 @@ def scale(api, requests):
         assert len({headers.get("X-Backend-Instance") for _, _, headers in outcomes}) >= 2
         stock, _ = api.expect(200, "GET", f"/stock/{sku}")
         assert stock["available"] == 1, stock
-        print("OK: eight concurrent requests with one idempotency key created one order", flush=True)
+        print(f"OK: eight HTTP 201 responses, one order {outcomes[0][1]['id']}, available 1", flush=True)
     finally:
         compose("start", "orders-consumer")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=["failover", "scale", "all"])
+    parser.add_argument("scenario", choices=["failover", "scale", "payment-restart", "all"])
     parser.add_argument("--requests", type=int, default=24)
+    parser.add_argument("--project-name", help="Compose project name")
     args = parser.parse_args()
     if args.requests < 8:
         parser.error("--requests must be at least 8")
-    api = API()
+    api = API(args.project_name)
+    if args.scenario in {"payment-restart", "all"}:
+        payment_restart(api)
     if args.scenario in {"failover", "all"}:
         failover(api)
     if args.scenario in {"scale", "all"}:

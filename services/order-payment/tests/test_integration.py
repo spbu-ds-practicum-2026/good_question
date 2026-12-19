@@ -130,7 +130,7 @@ def test_error_after_decrement_rolls_back_transaction(system):
     assert checkout(system)["status"] == "PENDING_PAYMENT"
 
 
-def test_parallel_orders_cannot_oversell(system):
+def test_parallel_orders_cannot_oversell(system, demo):
     users = [f"u{i}" for i in range(10)]
     for user in users:
         prepare(system, user, stock=5)
@@ -149,8 +149,12 @@ def test_parallel_orders_cannot_oversell(system):
     assert sum(result is not None for result in results) == 5
     assert stock(system) == 0
     with system.order_sessions() as session:
-        assert session.scalar(select(func.count()).select_from(m.Order)) == 5
-        assert session.scalar(select(func.sum(m.Reservation.quantity))) == 5
+        demo.check("Из 10 параллельных заказов на 5 единиц товара",
+                   {"accepted": sum(result is not None for result in results),
+                    "rejected": results.count(None), "stock": stock(system),
+                    "orders": session.scalar(select(func.count()).select_from(m.Order)),
+                    "reserved": session.scalar(select(func.sum(m.Reservation.quantity)))},
+                   {"accepted": 5, "rejected": 5, "stock": 0, "orders": 5, "reserved": 5})
 
 
 def test_concurrent_same_key_creates_one_order(system):
@@ -185,7 +189,7 @@ def test_replay_returns_original_response_even_after_payment_and_catalog_failure
     assert system.orders.get_order(order["id"], "u")["status"] == "PAID"
 
 
-def test_retry_after_lost_http_response_keeps_single_order(system):
+def test_retry_after_lost_http_response_keeps_single_order(system, demo):
     import httpx
     from fastapi.testclient import TestClient
 
@@ -206,6 +210,7 @@ def test_retry_after_lost_http_response_keeps_single_order(system):
             if lose_first_response:
                 assert response.status_code == 201
                 lose_first_response = False
+                demo.evidence("Заказ зафиксирован; имитируем потерю HTTP-ответа", orderId=response.json()["id"])
                 # Commit completed, but the client never received the HTTP response.
                 raise httpx.ReadTimeout("Response lost after checkout commit", request=request)
             return httpx.Response(
@@ -221,10 +226,15 @@ def test_retry_after_lost_http_response_keeps_single_order(system):
     assert retry.headers["Idempotency-Replayed"] == "true"
     assert stock(system) == 9
     with system.order_sessions() as session:
-        assert session.scalar(select(func.count()).select_from(m.Order)) == 1
-        assert session.scalar(select(func.count()).select_from(m.IdempotencyKey)) == 1
+        demo.check("Повтор запроса с прежним ключом",
+                   {"http": retry.status_code, "replayed": retry.headers["Idempotency-Replayed"],
+                    "stock": stock(system),
+                    "orders": session.scalar(select(func.count()).select_from(m.Order)),
+                    "keys": session.scalar(select(func.count()).select_from(m.IdempotencyKey))},
+                   {"http": 201, "replayed": "true", "stock": 9, "orders": 1, "keys": 1})
         saved = session.scalar(select(m.IdempotencyKey))
         assert retry.json() == saved.response
+        demo.evidence("Клиент получил сохранённый ответ", orderId=retry.json()["id"])
 
 
 def test_key_with_different_body_is_422(system):
@@ -269,11 +279,14 @@ def test_expiration_releases_only_once(system):
     assert system.orders.get_order(order["id"], "u")["status"] == "CANCELLED"
 
 
-def test_late_success_refunds_without_reviving_order(system):
+def test_late_success_refunds_without_reviving_order(system, demo):
     prepare(system)
     order = checkout(system)
     expire_order(system, order["id"])
     system.orders.expire()
+    demo.evidence("Тест переносит срок заказа в прошлое и запускает обработчик истечения",
+                  orderId=order["id"], status=system.orders.get_order(order["id"], "u")["status"],
+                  stock=stock(system))
     _, result = complete(system, order)
     system.orders.handle_payment(result.model_copy(update={"event_id": uuid4()}))
     refunds = [e for e in outbox_events(system.order_sessions, m.Outbox)
@@ -281,9 +294,11 @@ def test_late_success_refunds_without_reviving_order(system):
     assert len(refunds) == 1
     assert system.payments.handle(refunds[0])
     assert not system.payments.handle(refunds[0])
-    assert system.payments.get(order["id"])["status"] == "REFUNDED"
-    assert system.orders.get_order(order["id"], "u")["status"] == "CANCELLED"
-    assert stock(system) == 10
+    demo.check("Запоздавшая успешная оплата вызывает возврат средств",
+               {"payment": system.payments.get(order["id"])["status"],
+                "order": system.orders.get_order(order["id"], "u")["status"],
+                "stock": stock(system), "refund_requests": len(refunds)},
+               {"payment": "REFUNDED", "order": "CANCELLED", "stock": 10, "refund_requests": 1})
 
 
 def test_payment_checks_deadline_without_expiry_worker(system):
@@ -296,40 +311,113 @@ def test_payment_checks_deadline_without_expiry_worker(system):
 
 
 def test_expiry_racing_payment_is_serialized(system, demo):
-    prepare(system)
-    order = checkout(system)
+    engine = system.order_sessions.kw["bind"]
+    # Warm two connections so connecting to PostgreSQL does not decide the race.
+    with engine.connect(), engine.connect():
+        pass
+
+    window_ms = 5
+    outcomes = set()
+    attempts = []
+    for attempt in range(1, 9):
+        demo.text(f"ГОНКА {attempt}: до истечения резерва {window_ms:g} мс.")
+        status = run_expiry_payment_race(system, demo, attempt, window_ms)
+        outcomes.add(status)
+        attempts.append({"attempt": attempt, "window_ms": window_ms, "status": status})
+        if outcomes == {"PAID", "CANCELLED"}:
+            break
+        # Adjust the deadline for the next independent race to help observe both outcomes.
+        window_ms = window_ms / 2 if status == "PAID" else window_ms * 2
+
+    demo.evidence("ИТОГ ОДНОГО ЗАПУСКА: результаты всех гонок", attempts=attempts)
+    assert outcomes == {"PAID", "CANCELLED"}
+    demo.finish("Integration-6A: получены оба допустимых исхода гонки")
+
+
+def run_expiry_payment_race(system, demo, attempt, window_ms):
+    sku = f"MILK-RACE-{attempt}"
+    system.orders.initialize_stock(sku, 10)
+    system.orders.change_cart("u", sku, 1)
+    order = checkout(system, key=f"race-{attempt}")
     command = next(e for e in outbox_events(system.order_sessions, m.Outbox)
-                   if e.event_type == "payment.requested")
+                   if e.event_type == "payment.requested" and str(e.data.order_id) == order["id"])
     system.payments.handle(command)
-    result = outbox_events(system.payment_sessions, pm.Outbox)[0]
-    expire_order(system, order["id"])
-    demo.evidence('Подготовка конкурентных обработчиков', orderId=order['id'], paymentEvent=str(result.event_id), deadline='уже истёк')
-    demo.check('Перед гонкой товар зарезервирован: из 10 доступно 9', stock(system), 9)
-    barrier = Barrier(2)
+    result = next(e for e in outbox_events(system.payment_sessions, pm.Outbox)
+                  if str(e.data.order_id) == order["id"])
+    with system.order_sessions() as session:
+        assert session.get(m.Stock, sku).available == 9
+    demo.text("Перед гонкой товар зарезервирован: из 10 доступно 9.")
+    deadline = None
+
+    def schedule_deadline():
+        nonlocal deadline
+        # Set the deadline just before both workers start, using PostgreSQL's clock.
+        with system.order_sessions.begin() as session:
+            deadline = session.scalar(update(m.Order).where(m.Order.id == order["id"]).values(
+                expires_at=func.clock_timestamp() + timedelta(milliseconds=window_ms)
+            ).returning(m.Order.expires_at))
+
+    barrier = Barrier(2, action=schedule_deadline)
 
     def expire():
         barrier.wait(timeout=5)
-        system.orders.expire()
+        expired = system.orders.expire()
+        if expired:
+            return expired
+        with system.order_sessions() as session:
+            session.execute(select(func.pg_sleep_until(deadline)))
+        return system.orders.expire()
 
     def pay():
         barrier.wait(timeout=5)
-        system.orders.handle_payment(result)
+        return system.orders.handle_payment(result)
 
+    demo.text("СТАРТ ГОНКИ: два потока запускаются одновременно, до истечения резерва. "
+              "Допустимые исходы: PAID или CANCELLED.")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(expire), pool.submit(pay)]
-        for future in futures:
-            future.result(timeout=15)
-    assert stock(system) == 10
-    assert system.orders.get_order(order["id"], "u")["refund_requested"]
+        expiry_future = pool.submit(expire)
+        payment_future = pool.submit(pay)
+        expired = expiry_future.result(timeout=15)
+        assert payment_future.result(timeout=15)
+
     with system.order_sessions() as session:
-        final = {'status': session.get(m.Order, order['id']).status,
-                 'reserve': session.get(m.Reservation, (order['id'], 'MILK')).status,
-                 'refund_commands': session.scalar(select(func.count()).select_from(m.Outbox).where(
-                     m.Outbox.event_type == 'payment.refund.requested'))}
-    final['available'] = stock(system)
-    demo.check('Два обработчика завершились согласованно: CANCELLED/RELEASED, один возврат',
-               final, {'status': 'CANCELLED', 'reserve': 'RELEASED', 'refund_commands': 1, 'available': 10})
-    demo.finish('Integration-6A: конкурентная обработка истёкшего заказа')
+        saved = session.get(m.Order, order["id"])
+        final = {
+            "status": saved.status,
+            "reserve": session.get(m.Reservation, (order["id"], sku)).status,
+            "refund_requested": saved.refund_requested,
+            "refund_commands": session.scalar(select(func.count()).select_from(m.Outbox).where(
+                m.Outbox.event_type == "payment.refund.requested",
+                m.Outbox.body["data"]["orderId"].astext == order["id"])),
+            "available": session.get(m.Stock, sku).available,
+            "history": list(session.scalars(select(m.History.status).where(
+                m.History.order_id == order["id"]).order_by(m.History.created_at))),
+        }
+
+    demo.evidence("Обработчики завершили гонку около срока резерва", orderId=order["id"],
+                  deadline=deadline, paymentEvent=str(result.event_id), expired_by_worker=expired)
+    expected = {
+        "PAID": {"status": "PAID", "reserve": "CONSUMED", "refund_requested": False,
+                 "refund_commands": 0, "available": 9, "history": ["PENDING_PAYMENT", "PAID"]},
+        "CANCELLED": {"status": "CANCELLED", "reserve": "RELEASED", "refund_requested": True,
+                      "refund_commands": 1, "available": 10,
+                      "history": ["PENDING_PAYMENT", "CANCELLED"]},
+    }
+    assert final["status"] in expected
+    assert expired in (0, 1)
+    if final["status"] == "PAID":
+        assert expired == 0
+        demo.text("ИСХОД: ОПЛАТА УСПЕЛА ДО ДЕДЛАЙНА. Заказ PAID, товар продан, "
+                  "expiry ничего не отменил, остаток 9, возвратов 0.")
+    elif expired:
+        demo.text("ИСХОД: EXPIRY ПЕРВЫМ ОТМЕНИЛ ЗАКАЗ. Заказ CANCELLED, товар возвращён "
+                  "на склад, остаток 10, запрошен один возврат оплаты.")
+    else:
+        demo.text("ИСХОД: ОПЛАТА ОПОЗДАЛА. Обработчик оплаты сам обнаружил истёкший резерв "
+                  "и отменил заказ. Остаток 10, запрошен один возврат оплаты.")
+    demo.check("Итог гонки согласован с резервом, складом и возвратом", final, expected[final["status"]])
+    assert system.orders.expire() == 0
+    return final["status"]
 
 
 def test_payment_wins_before_deadline_and_expiry_never_releases_consumed(system, demo):
@@ -507,7 +595,7 @@ def test_api_cart_orders_history_and_ownership(system):
     with TestClient(app) as client:
         assert client.post("/cart/items", headers=headers, json={"sku": "MILK", "quantity": 1}
                            ).status_code == 204
-        assert client.put("/cart/items/MILK", headers=headers, json={"quantity": 2}
+        assert client.patch("/cart/items/MILK", headers=headers, json={"quantity": 2}
                           ).status_code == 204
         assert client.get("/cart", headers=headers).json()["total"] == 25100
         response = client.post("/orders", headers={**headers, "Idempotency-Key": "api-key"},

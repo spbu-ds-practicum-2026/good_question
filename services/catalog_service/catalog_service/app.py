@@ -109,7 +109,9 @@ def create_app(
             raise DomainError(404, "product_not_found", "Товар не найден")
         return ProductPriceOut(sku=product.sku, price=product.price, currency=product.currency)
 
-    @app.post("/products", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
+    @app.post("/products", response_model=ProductOut, status_code=status.HTTP_201_CREATED,
+              include_in_schema=False)
+    @app.post("/admin/products", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
     def create_product(
         payload: ProductCreate,
         session: DbSession,
@@ -155,7 +157,8 @@ def create_app(
 
         return product
 
-    @app.patch("/products/{sku}", response_model=ProductOut)
+    @app.patch("/products/{sku}", response_model=ProductOut, include_in_schema=False)
+    @app.put("/admin/products/{sku}", response_model=ProductOut)
     def update_product(
         sku: str,
         payload: ProductUpdate,

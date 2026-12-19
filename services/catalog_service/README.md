@@ -20,7 +20,7 @@ GET /internal/products/{sku}/price
 
 ### Начальная установка остатка
 
-При административном `POST /products` обязательно передаётся `initial_stock` (в том числе `0`, чтобы Order Service создал запись остатка). Catalog вызывает Order Service:
+При административном `POST /admin/products` обязательно передаётся `initial_stock` (в том числе `0`, чтобы Order Service создал запись остатка). Catalog вызывает Order Service:
 
 ```http
 PUT /stock/MILK-001/initial
@@ -36,7 +36,7 @@ Order Service хранит исходный остаток по SKU. Повто�
 Путь настраивается через `ORDER_INITIAL_STOCK_PATH` и содержит `{sku}`.
 Catalog делает ограниченное число повторов с тем же телом и таймаутом
 по умолчанию 2 секунды. Пока Order не подтвердил начальный остаток, товар
-остаётся неактивным. После временной ошибки повторите `POST /products`
+остаётся неактивным. После временной ошибки повторите `POST /admin/products`
 с теми же данными.
 
 ## API
@@ -50,8 +50,8 @@ Catalog делает ограниченное число повторов с т�
 | GET | `/products` | Список, поиск и фильтры | пользователь |
 | GET | `/products/{sku}` | Карточка товара | пользователь |
 | GET | `/internal/products/{sku}/price` | Актуальная цена для Order | внутренняя сеть |
-| POST | `/products` | Создание товара и установка начального остатка | admin |
-| PATCH | `/products/{sku}` | Изменение товара | admin |
+| POST | `/admin/products` | Создание товара и установка начального остатка | admin |
+| PUT | `/admin/products/{sku}` | Изменение товара | admin |
 
 Фильтры списка: `q`, `category`, `minPrice`, `maxPrice`, `limit`, `offset`.
 
