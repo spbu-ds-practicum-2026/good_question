@@ -160,7 +160,8 @@ def create_app(
         service.change_cart(user.user_id, body.sku, body.quantity, add=True)
         return Response(status_code=204)
 
-    @app.put("/cart/items/{sku}", status_code=204)
+    @app.put("/cart/items/{sku}", status_code=204, include_in_schema=False)
+    @app.patch("/cart/items/{sku}", status_code=204)
     def set_cart(sku: SKU, body: CartChange, user: User):
         service.change_cart(user.user_id, sku, body.quantity)
         return Response(status_code=204)
@@ -175,7 +176,8 @@ def create_app(
         require_admin(user)
         return service.initialize_stock(sku, body.quantity)
 
-    @app.put("/stock/{sku}")
+    @app.put("/stock/{sku}", include_in_schema=False)
+    @app.put("/admin/stock/{sku}")
     def set_stock(sku: SKU, body: StockChange, user: User):
         require_admin(user)
         return service.set_stock(sku, body.quantity, body.expected_available)

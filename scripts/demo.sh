@@ -7,7 +7,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "$*" >&2; exit 1; }
 token() { dc exec -T gateway python -m gateway.tokens "$@"; }
 json_expect() {
-    python3 - "$response" "$1" <<'PY'
+    python3 - "$response" "$1" "${order_id:-}" <<'PY'
 import json
 import sys
 
@@ -19,6 +19,9 @@ checks = {
     "stock_two": lambda: data.get("available") == 2,
     "upstream_unavailable": lambda: data.get("error", {}).get("code") == "upstream_unavailable",
     "payment_pending": lambda: data.get("status") == "PENDING_PAYMENT",
+    "paid_in_history": lambda: any(
+        order.get("id") == sys.argv[3] and order.get("status") == "PAID" for order in data
+    ),
 }
 if not checks[check]():
     raise SystemExit(f"JSON assertion failed: {check}")
@@ -34,6 +37,23 @@ expect_http() {
         cat "$response" >&2
         fail "Ожидался HTTP $expected"
     fi
+}
+
+prepare_cart() {
+    local sku="DEMO-$demo_id" admin_header
+    admin_header="Authorization: Bearer $(token admin)"
+    expect_http 201 /admin/products -H "$admin_header" -H "Content-Type: application/json" \
+        --data "{\"sku\":\"$sku\",\"name\":\"Demo product\",\"category\":\"Demo\",\"price\":100,\"initial_stock\":2}"
+    expect_http 204 /cart/items -H "$user_header" -H "Content-Type: application/json" \
+        --data "{\"sku\":\"$sku\",\"quantity\":1}"
+}
+
+checkout_order() {
+    expect_http 201 /orders -H "$user_header" -H "Content-Type: application/json" \
+        -H "Idempotency-Key: demo-$demo_id" \
+        --data '{"pickup_point":"shop-1","payment_mode":"success"}'
+    order_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["id"])' "$response")
+    json_expect payment_pending
 }
 
 orders_sql() {
@@ -74,10 +94,28 @@ payment_effect() {
 SELECT json_build_object(
     'status', (SELECT status FROM orders WHERE id = :'order_id'),
     'reserves', (SELECT array_agg(status ORDER BY sku) FROM reservations WHERE order_id = :'order_id'),
+    'available', (SELECT array_agg(stock.available ORDER BY reservations.sku)
+                  FROM reservations JOIN stock USING (sku) WHERE order_id = :'order_id'),
     'history', (SELECT count(*) FROM order_history WHERE order_id = :'order_id'),
     'notifications', (SELECT count(*) FROM notifications WHERE order_id = :'order_id')
 );
 SQL
+}
+
+expect_payment_effect() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json
+import sys
+
+actual = json.loads(sys.argv[1])
+expected = {
+    "status": sys.argv[2], "reserves": [sys.argv[3]], "available": [1],
+    "history": int(sys.argv[4]), "notifications": int(sys.argv[4]),
+}
+print(json.dumps({"actual": actual, "expected": expected}, indent=2))
+if actual != expected:
+    raise SystemExit("Order state assertion failed")
+PY
 }
 
 republish_result() {
@@ -154,37 +192,39 @@ case "$1" in
         expect_http 200 '/products?limit=1' -H "$user_header"
         json_expect one_item
         data="{\"sku\":\"DEMO-$demo_id\",\"name\":\"Gateway test product\",\"category\":\"Demo\",\"price\":100,\"initial_stock\":2}"
-        expect_http 403 /products -H "$user_header" -H "Content-Type: application/json" --data "$data"
+        expect_http 403 /admin/products -H "$user_header" -H "Content-Type: application/json" --data "$data"
         admin_header="Authorization: Bearer $(token admin)"
-        expect_http 201 /products -H "$admin_header" -H "Content-Type: application/json" --data "$data"
+        expect_http 201 /admin/products -H "$admin_header" -H "Content-Type: application/json" --data "$data"
         expect_http 200 "/stock/DEMO-$demo_id" -H "$user_header"
         json_expect stock_two
         ;;
     catalog-outage)
         expect_http 200 /products -H "$user_header"
+        prepare_cart
+        checkout_order
+        poll paid_order
+        say "До остановки Catalog заказ $order_id оплачен"
         recovery=catalog
         dc stop catalog
         expect_http 503 /products -H "$user_header"
         json_expect upstream_unavailable
         expect_http 200 /orders -H "$user_header"
+        json_expect paid_in_history
+        say "Заказ $order_id доступен в истории при отказе Catalog"
         dc start --wait --wait-timeout 60 catalog
         recovery=
         poll catalog_available
         expect_http 200 /products -H "$user_header"
         ;;
     broker-outage)
-        expect_http 204 /cart/items -H "$user_header" -H "Content-Type: application/json" \
-            --data '{"sku":"MILK-001","quantity":1}'
+        prepare_cart
         recovery=rabbitmq
         dc stop rabbitmq
-        expect_http 201 /orders -H "$user_header" -H "Content-Type: application/json" \
-            -H "Idempotency-Key: demo-$demo_id" \
-            --data '{"pickup_point":"shop-1","payment_mode":"success"}'
-        order_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["id"])' "$response")
-        json_expect payment_pending
+        checkout_order
         say "Заказ $order_id создан; ждём фиксацию неудачной попытки публикации в Outbox"
         poll pending_outbox
         say "Заказ $order_id · PENDING_PAYMENT · payment.requested остался в Outbox"
+        expect_payment_effect "$(payment_effect)" PENDING_PAYMENT ACTIVE 1
         dc start --wait --wait-timeout 75 rabbitmq
         recovery=
         poll paid_order
@@ -197,6 +237,7 @@ SQL
         [[ -n $published_event ]] || fail "Outbox не подтвердил публикацию"
         say "Брокер восстановлен · $published_event опубликован · заказ PAID"
         before=$(payment_effect)
+        expect_payment_effect "$before" PAID CONSUMED 2
         recovery=orders-consumer
         dc stop orders-consumer
         duplicate_id=$(republish_result)

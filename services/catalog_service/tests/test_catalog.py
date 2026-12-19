@@ -47,7 +47,7 @@ def admin_headers():
 
 def test_product_crud_search_and_price():
     client, order = make_client()
-    response = client.post("/products", headers=admin_headers(), json={
+    response = client.post("/admin/products", headers=admin_headers(), json={
         "sku": "MILK-01", "name": "Молоко", "category": "Молочные продукты",
         "price": 90, "currency": "RUB", "initial_stock": 0,
     })
@@ -58,14 +58,17 @@ def test_product_crud_search_and_price():
     assert client.get("/internal/products/MILK-01/price").json() == {
         "sku": "MILK-01", "price": 90, "currency": "RUB"
     }
-    assert client.patch("/products/MILK-01", headers=admin_headers(), json={"price": 95}).json()["price"] == 95
+    updated = client.put("/admin/products/MILK-01", headers=admin_headers(), json={"price": 95})
+    assert updated.status_code == 200
+    assert updated.json()["price"] == 95
+    assert client.get("/products/MILK-01").json()["price"] == 95
     assert order.calls == [("MILK-01", 0)]
 
 
 def test_initial_stock_is_confirmed_before_product_becomes_visible():
     client, order = make_client()
     order.fail = True
-    response = client.post("/products", headers=admin_headers(), json={
+    response = client.post("/admin/products", headers=admin_headers(), json={
         "sku": "BREAD-01", "name": "Хлеб", "category": "Хлеб",
         "price": 50, "initial_stock": 7,
     })
@@ -80,7 +83,7 @@ def test_initial_stock_is_confirmed_before_product_becomes_visible():
                               {'create_HTTP': 503, 'get_product_HTTP': 404})
 
     order.fail = False
-    response = client.post("/products", headers=admin_headers(), json={
+    response = client.post("/admin/products", headers=admin_headers(), json={
         "sku": "BREAD-01", "name": "Хлеб", "category": "Хлеб",
         "price": 50, "initial_stock": 7,
     })
@@ -96,19 +99,25 @@ def test_initial_stock_is_confirmed_before_product_becomes_visible():
 
 def test_admin_required_and_validation():
     client, _ = make_client()
-    payload = {"sku": "EGG-01", "name": "Яйца", "category": "Яйца", "price": -1}
-    assert client.post("/products", json=payload).status_code == 401
-    assert client.post("/products", headers=admin_headers(), json=payload).status_code == 422
+    payload = {"sku": "EGG-01", "name": "Яйца", "category": "Яйца", "price": 100, "initial_stock": 0}
+    user_headers = {"X-User-Id": "user-1", "X-User-Role": "user"}
+    assert client.post("/admin/products", json=payload).status_code == 401
+    assert client.post("/admin/products", headers=admin_headers(),
+                       json={**payload, "price": -1}).status_code == 422
+    assert client.post("/admin/products", headers=user_headers, json=payload).status_code == 403
+    assert client.put("/admin/products/EGG-01", json={"price": 100}).status_code == 401
+    assert client.put("/admin/products/EGG-01", headers=user_headers,
+                      json={"price": 100}).status_code == 403
 
 
 def test_repeated_product_creation_preserves_initial_stock_contract():
     client, order = make_client()
     payload = {"sku":"P2", "name":"Товар", "category":"Тест", "price":20, "initial_stock":20}
-    assert client.post('/products', headers=admin_headers(), json=payload).status_code == 201
-    assert client.post('/products', headers=admin_headers(), json=payload).status_code == 201
+    assert client.post('/admin/products', headers=admin_headers(), json=payload).status_code == 201
+    assert client.post('/admin/products', headers=admin_headers(), json=payload).status_code == 201
     assert order.calls == [('P2',20), ('P2',20)]
-    assert client.post('/products', headers=admin_headers(),
+    assert client.post('/admin/products', headers=admin_headers(),
                        json={**payload, 'initial_stock':21}).status_code == 409
-    assert client.post('/products', headers=admin_headers(),
+    assert client.post('/admin/products', headers=admin_headers(),
                        json={**payload, 'name':'Другой'}).status_code == 409
     assert client.get('/products').json()['total'] == 1

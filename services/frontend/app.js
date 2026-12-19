@@ -66,8 +66,8 @@
     notice('productMessage','');
     $('productDetail').innerHTML = '<p>Загрузка…</p>'; $('productDialog').showModal();
     try {
-      const [p, stock] = await Promise.all([api(cfg.ROUTES.product(sku)), api(cfg.ROUTES.stock(sku))]);
-      $('productDetail').innerHTML = `<div class="product-visual">${productIcon(p.category)}</div><h2>${esc(p.name)}</h2><p>${esc(p.category)}</p><p class="muted">SKU: ${esc(p.sku)}</p><p class="price">${money(p.price)}</p><p>Доступно: <strong>${stock.available}</strong> шт.</p><button class="button button-primary full" data-add="${esc(p.sku)}" data-sold-out="${stock.available === 0}" ${stock.available === 0 ? 'disabled' : ''}>В корзину</button><p class="muted tiny">Добавление в корзину не резервирует товар. Остаток проверяется повторно при оформлении.</p>`;
+      const p = await api(cfg.ROUTES.product(sku));
+      $('productDetail').innerHTML = `<div class="product-visual">${productIcon(p.category)}</div><h2>${esc(p.name)}</h2><p>${esc(p.category)}</p><p class="muted">SKU: ${esc(p.sku)}</p><p class="price">${money(p.price)}</p><button class="button button-primary full" data-add="${esc(p.sku)}" ${state.busy || attempt() ? 'disabled' : ''}>В корзину</button><p class="muted tiny">Наличие проверяется при добавлении в корзину и оформлении заказа.</p>`;
     } catch (e) { if (!e.stale) $('productDetail').innerHTML = `<p class="notice error">${esc(e.message)}</p>`; }
   }
   function renderCart() {
@@ -79,7 +79,7 @@
     $('checkoutButton').disabled = state.busy || !rows.length || !!pending;
     $('pendingCheckout').classList.toggle('hidden', !pending);
     $('retryCheckout').disabled = state.busy;
-    document.querySelectorAll('[data-qty],[data-remove],[data-add]').forEach(button => { button.disabled = state.busy || !!pending || button.dataset.soldOut === 'true'; });
+    document.querySelectorAll('[data-qty],[data-remove],[data-add]').forEach(button => { button.disabled = state.busy || !!pending; });
   }
   async function loadCart() {
     if (!state.token) { state.cart = {items:[],total:0}; renderCart(); return; }
@@ -169,7 +169,7 @@
     const editing = $('editingSku').value;
     const body = {name:$('adminName').value.trim(),category:$('adminCategory').value.trim(),price:Number($('adminPrice').value),currency:'RUB'};
     if (!editing) { body.sku = $('adminSku').value.trim(); body.initial_stock = Number($('adminStock').value); }
-    try { await api(editing ? cfg.ROUTES.product(editing) : cfg.ROUTES.products,{method:editing ? 'PATCH' : 'POST',body:JSON.stringify(body)}); clearProductForm(); await loadAdmin(); await loadProducts(); toast('Товар сохранён'); }
+    try { await api(editing ? cfg.ROUTES.adminProduct(editing) : cfg.ROUTES.adminProducts,{method:editing ? 'PUT' : 'POST',body:JSON.stringify(body)}); clearProductForm(); await loadAdmin(); await loadProducts(); toast('Товар сохранён'); }
     catch (e) { report(e); } finally { if (button) button.disabled = false; }
   }
   async function openStock(sku) {
@@ -178,7 +178,7 @@
   }
   async function saveStock(event) {
     event.preventDefault(); const button = $('saveStock'); button.disabled = true;
-    try { await api(cfg.ROUTES.stock($('stockSku').value),{method:'PUT',body:JSON.stringify({quantity:Number($('stockQuantity').value),expected_available:Number($('stockExpected').value)})}); $('stockDialog').close(); toast('Доступный остаток сохранён'); }
+    try { await api(cfg.ROUTES.adminStock($('stockSku').value),{method:'PUT',body:JSON.stringify({quantity:Number($('stockQuantity').value),expected_available:Number($('stockExpected').value)})}); $('stockDialog').close(); toast('Доступный остаток сохранён'); }
     catch (e) { report(e); if (e.code === 'stock_changed') { $('stockDialog').close(); await openStock($('stockSku').value); } }
     finally { button.disabled = false; }
   }
@@ -212,7 +212,7 @@
     else if (button.dataset.qty) {
       const row = state.cart.items.find(item => item.sku === button.dataset.sku); if (!row) return;
       const quantity = row.quantity + Number(button.dataset.qty);
-      mutateCart(cfg.ROUTES.cartItem(row.sku),quantity > 0 ? {method:'PUT',body:JSON.stringify({quantity})} : {method:'DELETE'});
+      mutateCart(cfg.ROUTES.cartItem(row.sku),quantity > 0 ? {method:'PATCH',body:JSON.stringify({quantity})} : {method:'DELETE'});
     } else if (button.dataset.remove) mutateCart(cfg.ROUTES.cartItem(button.dataset.remove),{method:'DELETE'});
     else if (button.dataset.order) openOrder(button.dataset.order);
     else if (button.dataset.status) changeStatus(button.dataset.id,button.dataset.status,button);

@@ -4,7 +4,10 @@ window.APP_CONFIG = {
   ROUTES: {
     products: '/products',
     product: sku => `/products/${encodeURIComponent(sku)}`,
+    adminProducts: '/admin/products',
+    adminProduct: sku => `/admin/products/${encodeURIComponent(sku)}`,
     stock: sku => `/stock/${encodeURIComponent(sku)}`,
+    adminStock: sku => `/admin/stock/${encodeURIComponent(sku)}`,
     cart: '/cart',
     cartItems: '/cart/items',
     cartItem: sku => `/cart/items/${encodeURIComponent(sku)}`,

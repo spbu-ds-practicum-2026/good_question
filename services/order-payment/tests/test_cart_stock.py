@@ -152,15 +152,18 @@ def test_stock_api_validation_and_roles(system):
     app = create_app(sessions=system.order_sessions, catalog=system.catalog)
     admin = {"X-User-Id":"a", "X-User-Role":"admin"}
     with TestClient(app) as client:
-        assert client.put('/stock/MILK', json={"quantity":3,"expected_available":5}).status_code == 401
-        assert client.put('/stock/MILK', headers={**admin,"X-User-Role":"user"},
+        assert client.put('/admin/stock/MILK', json={"quantity":3,"expected_available":5}).status_code == 401
+        assert client.put('/admin/stock/MILK', headers={**admin,"X-User-Role":"user"},
                           json={"quantity":3,"expected_available":5}).status_code == 403
         for value in [-1, 1.5, True, "3", 2_000_000_001]:
-            assert client.put('/stock/MILK', headers=admin,
+            assert client.put('/admin/stock/MILK', headers=admin,
                               json={"quantity":value,"expected_available":5}).status_code == 422
-        assert client.put('/stock/MILK', headers=admin,
-                          json={"quantity":3,"expected_available":5}).json()["available"] == 3
-        assert client.put('/stock/MILK', headers=admin,
+        response = client.put('/admin/stock/MILK', headers=admin,
+                              json={"quantity":3,"expected_available":5})
+        assert response.status_code == 200
+        assert response.json()["available"] == 3
+        assert client.get('/stock/MILK', headers=admin).json()["available"] == 3
+        assert client.put('/admin/stock/MILK', headers=admin,
                           json={"quantity":2,"expected_available":5}).status_code == 409
 
 
